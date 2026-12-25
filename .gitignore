@@ -26,3 +26,7 @@ ffmpeg2pass-*.log*
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Local agent instructions
+AGENTS.md
+
