@@ -19,10 +19,13 @@ def escape_ffmpeg_filter_path(path: str) -> str:
     """Escape a filesystem path for use inside an FFmpeg filter argument."""
     escaped = os.path.abspath(path).replace("\\", "/")
     escaped = escaped.replace(":", r"\:")
-    escaped = escaped.replace("'", r"\'")
+    # Inside FFmpeg single-quoted filter option strings, a literal single quote
+    # requires closing, triple-backslash escaping, and reopening.
+    escaped = escaped.replace("'", r"'\\\''")
     escaped = escaped.replace("[", r"\[")
     escaped = escaped.replace("]", r"\]")
     escaped = escaped.replace(",", r"\,")
+    escaped = escaped.replace(";", r"\;")
     return escaped
 
 
@@ -114,18 +117,21 @@ def shift_subtitle_file(
         delta_cs = int(round(offset_sec * 100))
 
         def _shift_ass_line(line: str) -> str:
-            if not line.startswith(("Dialogue:", "Comment:")):
-                return line
-            parts = line.split(",", 9)
+            cleaned = line.lstrip("\ufeff")
+            stripped = cleaned.lstrip()
+            if not stripped.startswith(("Dialogue:", "Comment:")):
+                return cleaned
+            leading_ws = cleaned[: len(cleaned) - len(stripped)]
+            parts = stripped.split(",", 9)
             if len(parts) < 3:
-                return line
+                return cleaned
             for idx in (1, 2):
                 m = _ASS_TIME_RE.fullmatch(parts[idx].strip())
                 if m:
                     h, mn, s, cs = map(int, m.groups())
                     total = ((h * 3600 + mn * 60 + s) * 100 + cs) + delta_cs
                     parts[idx] = _format_ass_cs(total)
-            return ",".join(parts)
+            return leading_ws + ",".join(parts)
 
         shifted = "\n".join(_shift_ass_line(ln) for ln in content.splitlines())
     else:
@@ -138,7 +144,13 @@ def shift_subtitle_file(
             ) + delta_ms
             return _format_srt_vtt_ms(total, sep)
 
-        shifted = _SRT_VTT_TIME_RE.sub(_shift_match, content)
+        # Shift only SRT/VTT cue timing lines so dialogue text with timestamps is untouched.
+        shifted = "\n".join(
+            _SRT_VTT_TIME_RE.sub(_shift_match, ln) if "-->" in ln else ln
+            for ln in content.splitlines()
+        )
+    if content.endswith(("\n", "\r")):
+        shifted += "\n"
 
     if work_dir:
         os.makedirs(work_dir, exist_ok=True)

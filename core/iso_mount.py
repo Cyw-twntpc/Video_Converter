@@ -83,7 +83,10 @@ class IsoMountManager:
         script = (
             f"$img = Mount-DiskImage -ImagePath '{escaped}' -PassThru -ErrorAction Stop; "
             "$vol = $img | Get-Volume -ErrorAction Stop; "
-            "if (-not $vol.DriveLetter) { throw '無法取得掛載後的磁碟機代號' }; "
+            "if (-not $vol.DriveLetter) { "
+            f"  Dismount-DiskImage -ImagePath '{escaped}' -ErrorAction SilentlyContinue | Out-Null; "
+            "  throw '無法取得掛載後的磁碟機代號' "
+            "}; "
             "Write-Output ($vol.DriveLetter + ':\\')"
         )
         out = _run_powershell(script, timeout=30.0)
@@ -115,19 +118,23 @@ class IsoMountManager:
             return False
 
     def dismount_all(self) -> int:
-        """Dismount all ISOs mounted by this manager; returns count attempted."""
+        """Dismount all ISOs mounted by this manager; returns count succeeded."""
         with self._lock:
             targets = list(self._owned_mounts)
-            self._owned_mounts.clear()
         count = 0
+        failed: Set[str] = set()
         for path in targets:
             escaped = escape_ps_single_quoted(path)
-            script = f"Dismount-DiskImage -ImagePath '{escaped}' -ErrorAction SilentlyContinue | Out-Null"
+            script = f"Dismount-DiskImage -ImagePath '{escaped}' -ErrorAction Stop | Out-Null"
             try:
                 _run_powershell(script, timeout=20.0)
                 count += 1
             except Exception:
-                pass
+                failed.add(path)
+        with self._lock:
+            for path in targets:
+                if path not in failed:
+                    self._owned_mounts.discard(path)
         return count
 
 
@@ -157,14 +164,19 @@ def inspect_bdmv_root(
 
     m2ts_entries = []
     try:
-        for name in os.listdir(stream_dir):
-            if name.lower().endswith(".m2ts"):
-                full_path = os.path.join(stream_dir, name)
-                if os.path.isfile(full_path):
-                    size = os.path.getsize(full_path)
-                    m2ts_entries.append((name, full_path, size))
+        names = os.listdir(stream_dir)
     except OSError:
         return [], has_aacs
+    for name in names:
+        if not name.lower().endswith(".m2ts"):
+            continue
+        full_path = os.path.join(stream_dir, name)
+        try:
+            if os.path.isfile(full_path):
+                size = os.path.getsize(full_path)
+                m2ts_entries.append((name, full_path, size))
+        except OSError:
+            continue
 
     # Show largest streams first (typically main movie / episodes).
     m2ts_entries.sort(key=lambda item: item[2], reverse=True)

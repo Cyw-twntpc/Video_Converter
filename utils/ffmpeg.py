@@ -167,14 +167,37 @@ def get_video_info(video_path: str):
         ]
         result = _run_hidden(cmd, timeout=20, check=True)
         data = json.loads(result.stdout)
+        streams = data.get("streams", [])
+        # Prefer actual video streams over embedded cover art (attached_pic).
         video_stream = next(
-            (s for s in data.get("streams", []) if s.get("codec_type") == "video"),
+            (
+                s
+                for s in streams
+                if s.get("codec_type") == "video"
+                and not (s.get("disposition") or {}).get("attached_pic", 0)
+            ),
             None,
         )
         if not video_stream:
+            video_stream = next(
+                (s for s in streams if s.get("codec_type") == "video"),
+                None,
+            )
+        if not video_stream:
             return None, "找不到影片串流"
 
-        duration = float(data.get("format", {}).get("duration", 0))
+        duration = 0.0
+        for raw_dur in (
+            data.get("format", {}).get("duration"),
+            video_stream.get("duration"),
+        ):
+            if raw_dur in (None, "", "N/A"):
+                continue
+            try:
+                duration = float(raw_dur)
+                break
+            except (TypeError, ValueError):
+                continue
         audio_stream = next(
             (s for s in data.get("streams", []) if s.get("codec_type") == "audio"),
             None,
@@ -197,6 +220,7 @@ def get_video_info(video_path: str):
             "width": int(video_stream["width"]),
             "height": int(video_stream["height"]),
             "codec": video_stream["codec_name"],
+            "pix_fmt": video_stream.get("pix_fmt") or "",
             "duration": duration,
             # Audio metadata lets the UI avoid -b:a warnings on silent inputs and
             # choose whether TS stream copy needs an audio-only re-encode.

@@ -71,6 +71,20 @@ def scaled_bitrate(value: str, factor: float) -> str:
     return str(int(round(number)))
 
 
+def _parse_bitrate_bps(value: str) -> Optional[float]:
+    """Parse an FFmpeg bitrate string like '4M' or '5000k' into bits per second."""
+    match = re.match(r"^(\d+(?:\.\d+)?)([kKmM]?)$", (value or "").strip())
+    if not match:
+        return None
+    number = float(match.group(1))
+    suffix = match.group(2).lower()
+    if suffix == "k":
+        return number * 1000.0
+    if suffix == "m":
+        return number * 1_000_000.0
+    return number
+
+
 def validate_bitrate_settings(settings: ConversionSettings) -> Optional[str]:
     """Return a Traditional Chinese error message if bitrate settings are invalid."""
     if settings.is_ts_stream_copy():
@@ -92,16 +106,32 @@ def validate_bitrate_settings(settings: ConversionSettings) -> Optional[str]:
         bufsize_set = bufsize not in ("", "0", "0M")
         if maxrate_set != bufsize_set:
             return "「最大位元率」與「緩衝區大小」必須同時填寫，或同時留空。"
-        if maxrate_set and not re.match(BITRATE_PATTERN, maxrate):
-            return "CRF 最大位元率格式不正確，請輸入例如 4M、5000k 或 800000。"
-        if bufsize_set and not re.match(BITRATE_PATTERN, bufsize):
-            return "CRF 緩衝區大小格式不正確，請輸入例如 8M、10000k 或 1600000。"
+        if maxrate_set and (
+            not re.match(BITRATE_PATTERN, maxrate)
+            or (_parse_bitrate_bps(maxrate) or 0.0) <= 0.0
+        ):
+            return "CRF 最大位元率格式不正確（需大於 0），請輸入例如 4M、5000k 或 800000。"
+        if bufsize_set and (
+            not re.match(BITRATE_PATTERN, bufsize)
+            or (_parse_bitrate_bps(bufsize) or 0.0) <= 0.0
+        ):
+            return "CRF 緩衝區大小格式不正確（需大於 0），請輸入例如 8M、10000k 或 1600000。"
         return None
 
+    parsed_values: Dict[str, float] = {}
     for label, value in fields:
         stripped = (value or "").strip()
-        if not stripped or not re.match(BITRATE_PATTERN, stripped):
-            return f"{label}格式不正確，請輸入例如 4M、5000k 或 800000。"
+        bps = _parse_bitrate_bps(stripped) if stripped else None
+        if bps is None or bps <= 0.0:
+            return f"{label}格式不正確（需大於 0），請輸入例如 4M、5000k 或 800000。"
+        parsed_values[label] = bps
+
+    if settings.rate_mode == "vbr" and settings.pass_mode != "twopass":
+        vbr_min = parsed_values["VBR 最小位元率"]
+        vbr_target = parsed_values["VBR 目標位元率"]
+        vbr_max = parsed_values["VBR 最大位元率"]
+        if not (vbr_min <= vbr_target <= vbr_max):
+            return "VBR 位元率順序錯誤：必須符合「最小 ≤ 目標 ≤ 最大」。"
     return None
 
 
@@ -134,7 +164,9 @@ def make_unique_output_path(candidate_path: str) -> str:
 
 
 def resolve_output_path(
-    input_path: str, settings: ConversionSettings
+    input_path: str,
+    settings: ConversionSettings,
+    input_base_dir: Optional[str] = None,
 ) -> Tuple[str, List[str]]:
     """Compute the destination file path and any informational logs."""
     notes: List[str] = []
@@ -153,8 +185,9 @@ def resolve_output_path(
             notes.append(f"輸出檔已存在，自動改名為: {os.path.basename(output_path)}")
         return output_path, notes
 
-    # Default: create a resolution subfolder next to the input file/folder.
-    input_dir = os.path.dirname(input_path)
+    # Default: create a resolution subfolder next to the input file/folder
+    # (or the provided writable base directory for mounted read-only ISOs).
+    input_dir = input_base_dir if input_base_dir else os.path.dirname(input_path)
     res_str = "original" if settings.keep_res else f"{settings.target_side}p"
     output_dir = os.path.join(input_dir, res_str)
     os.makedirs(output_dir, exist_ok=True)
@@ -285,6 +318,31 @@ def build_ts_stream_copy_command(
     return cmd, notes
 
 
+def _merge_subtitle_args(emb_args: List[str], ext_args: List[str]) -> List[str]:
+    """Combine embedded and external soft-subtitle mapping args with a single -c:s."""
+    if not ext_args:
+        return emb_args
+    if not emb_args:
+        return ext_args
+    maps: List[str] = []
+    codec_val = ""
+    for group in (emb_args, ext_args):
+        idx = 0
+        while idx < len(group):
+            flag = group[idx]
+            if flag == "-map" and idx + 1 < len(group):
+                maps.extend(["-map", group[idx + 1]])
+                idx += 2
+            elif flag == "-c:s" and idx + 1 < len(group):
+                codec_val = group[idx + 1]
+                idx += 2
+            else:
+                idx += 1
+    if codec_val:
+        maps.extend(["-c:s", codec_val])
+    return maps
+
+
 def _build_scale_filter(
     video_info: Dict,
     settings: ConversionSettings,
@@ -297,7 +355,10 @@ def _build_scale_filter(
         return [], notes
 
     target_side = settings.target_side
-    w, h = video_info["width"], video_info["height"]
+    w, h = int(video_info.get("width") or 0), int(video_info.get("height") or 0)
+    if w <= 0 or h <= 0:
+        notes.append("警告：影片寬高資訊無效，已略過縮放。")
+        return [], notes
     if min(w, h) <= target_side:
         notes.append("影片解析度不大於目標值，不進行縮放。")
         return [], notes
@@ -369,9 +430,18 @@ def build_encode_commands(
 
     burn_any_sub = burn_ext_sub or (burn_emb_rel_idx is not None)
 
+    # Determine if 10-bit input must be decoded on CPU for h264_nvenc (which is 8-bit only).
+    input_pix_fmt = (video_info.get("pix_fmt") or "").lower()
+    force_8bit_cpu_decode = bool(
+        use_gpu
+        and not burn_any_sub
+        and settings.gpu_encoder == "h264_nvenc"
+        and ("10" in input_pix_fmt or "p010" in input_pix_fmt)
+    )
+
     # CPU subtitles filter cannot operate on CUDA surface memory; decode on CPU
     # and hand system-memory frames to NVENC/libx264 when burning subtitles in.
-    if use_gpu and not burn_any_sub:
+    if use_gpu and not burn_any_sub and not force_8bit_cpu_decode:
         input_codec = video_info.get("codec", "")
         if input_codec in HW_DECODER_MAP:
             hw_decoder = HW_DECODER_MAP[input_codec]
@@ -384,6 +454,10 @@ def build_encode_commands(
             notes.append(
                 f"警告: 輸入編碼 '{input_codec}' 不在支援的硬解列表中，將使用 CPU 軟解。"
             )
+    elif use_gpu and force_8bit_cpu_decode:
+        notes.append(
+            f"偵測到 10-bit 來源 ({input_pix_fmt}) 搭配 h264_nvenc，改用 CPU 解碼並轉為 8-bit (yuv420p)。"
+        )
     elif use_gpu and burn_any_sub:
         notes.append("硬字幕燒錄模式：改用 CPU 軟解套用字幕濾鏡後，再由 GPU 編碼。")
 
@@ -436,12 +510,11 @@ def build_encode_commands(
         vf.append(sub_filter)
         notes.append(f"啟用內建字幕軌 #{override.burn_embedded_index} 硬字幕燒錄。")
 
-    # When burning subtitles on CPU for NVENC, keep scaling on CPU so frames stay
-    # in one memory space before NVENC encodes them.
+    # When burning subtitles or converting 10-bit for h264_nvenc on CPU, keep scaling on CPU.
     scale_vf, vf_notes = _build_scale_filter(
         video_info,
         settings,
-        use_gpu=bool(use_gpu and not burn_any_sub),
+        use_gpu=bool(use_gpu and not burn_any_sub and not force_8bit_cpu_decode),
         hw_decoder=hw_decoder,
     )
     notes.extend(vf_notes)
@@ -453,32 +526,39 @@ def build_encode_commands(
     encoder = settings.gpu_encoder if use_gpu else "libx264"
     preset = settings.encoder_preset(use_gpu)
 
-    # Determine output subtitle args: external soft-sub, selective embedded, or global default.
-    if ext_sub_map_args:
-        sub_args = ext_sub_map_args
-        sub_notes: List[str] = []
-    elif burn_any_sub:
+    # Determine output subtitle args: keep selected/default embedded tracks
+    # alongside any external soft subtitle when the container supports it.
+    if burn_any_sub:
         sub_args = []
-        sub_notes = []
+        sub_notes: List[str] = []
     elif override and override.selected_embedded_indices is not None:
         selected_set = set(override.selected_embedded_indices)
         filtered_streams = [
             s for s in sub_streams if int(s.get("index", -1)) in selected_set
         ]
         filtered_codecs = [s.get("codec") or "" for s in filtered_streams]
-        sub_args, sub_notes = subtitle_output_args(
-            container,
-            bool(filtered_streams),
-            filtered_codecs,
-            filtered_streams,
-        )
+        if container == ".mkv" and filtered_streams:
+            emb_args = []
+            for stream in filtered_streams:
+                emb_args.extend(["-map", f"0:{stream['index']}"])
+            emb_args.extend(["-c:s", "copy"])
+            sub_notes = []
+        else:
+            emb_args, sub_notes = subtitle_output_args(
+                container,
+                bool(filtered_streams),
+                filtered_codecs,
+                filtered_streams,
+            )
+        sub_args = _merge_subtitle_args(emb_args, ext_sub_map_args)
     else:
-        sub_args, sub_notes = subtitle_output_args(
+        emb_args, sub_notes = subtitle_output_args(
             container,
             settings.keep_subtitles,
             video_info.get("subtitle_codecs") or [],
             sub_streams,
         )
+        sub_args = _merge_subtitle_args(emb_args, ext_sub_map_args)
 
     # CPU 2-pass path
     if settings.pass_mode == "twopass" and not use_gpu:
@@ -599,7 +679,7 @@ def build_encode_commands(
             ]
         )
 
-    if not use_gpu or burn_any_sub:
+    if not use_gpu or burn_any_sub or force_8bit_cpu_decode:
         cmd.extend(["-pix_fmt", "yuv420p"])
 
     if video_info.get("has_audio", True):
