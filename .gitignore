@@ -30,3 +30,12 @@ Desktop.ini
 # Local agent instructions
 AGENTS.md
 
+# Local user preferences
+settings.json
+
+# Local MakeMKV files (personal use only; not redistributed)
+MakeMKV 2.1.0/
+vendor/makemkv/
+vendor/makemkv_data/
+
+
