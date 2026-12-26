@@ -12,6 +12,7 @@ from nicegui import Client, app, native, ui
 
 from core.batch_manager import BatchManager
 from core.preview import PreviewRegistry
+from core.settings import load_settings
 from ui.app import create_app
 from ui.preview_routes import register_preview_routes
 
@@ -28,11 +29,13 @@ def _ensure_std_streams() -> None:
 
 
 def _select_port(preferred: int = 8080) -> int:
-    """Use the preferred local port when free, otherwise pick an open port."""
+    """Use the preferred local port when bindable, otherwise pick an open port."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        if sock.connect_ex(("127.0.0.1", preferred)) != 0:
+        try:
+            sock.bind(("127.0.0.1", preferred))
             return preferred
-    return native.find_open_port()
+        except OSError:
+            return native.find_open_port()
 
 
 def main() -> None:
@@ -77,7 +80,8 @@ def main() -> None:
             shutdown_task = asyncio.get_running_loop().create_task(_delayed_shutdown())
 
     def _on_startup() -> None:
-        manager.cleanup_stale_workspaces()
+        settings = load_settings()
+        manager.cleanup_stale_workspaces(makemkv_temp_dir=settings.makemkv_temp_dir)
         manager.start_gpu_probe()
         manager.start_makemkv_probe()
 

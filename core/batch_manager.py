@@ -1,6 +1,7 @@
 """Background batch conversion orchestrator (zero UI dependencies)."""
 
 import copy
+import errno
 import glob
 import os
 import re
@@ -96,6 +97,8 @@ class BatchManager:
         self._current_duration = 0.0
         self._current_speed = 0.0
         self._current_file_percent = 0.0
+        self._progress_offset = 0.0
+        self._progress_span = 100.0
         self._success_count = 0
         self._failed_count = 0
         self._summary_text = ""
@@ -126,7 +129,7 @@ class BatchManager:
     # ------------------------------------------------------------------
     # Startup / GPU Probe
     # ------------------------------------------------------------------
-    def cleanup_stale_workspaces(self) -> None:
+    def cleanup_stale_workspaces(self, makemkv_temp_dir: str = "") -> None:
         """Remove leftover temp concat and MakeMKV folders from crashed runs."""
         try:
             removed = cleanup_stale_concat_workspaces()
@@ -136,6 +139,9 @@ class BatchManager:
             self.append_log(f"清理舊暫存資料夾時發生錯誤: {exc}")
         try:
             removed_mkv = cleanup_stale_makemkv_workspaces()
+            custom_dir = (makemkv_temp_dir or "").strip()
+            if custom_dir:
+                removed_mkv += cleanup_stale_makemkv_workspaces(base_dir=custom_dir)
             if removed_mkv:
                 self.append_log(f"已清理 {removed_mkv} 個舊的 MakeMKV 暫存資料夾。")
         except Exception as exc:
@@ -166,14 +172,13 @@ class BatchManager:
             if available:
                 self._makemkv_version = info or "已安裝"
                 self._makemkv_error = None
+                log_msg = f"已載入內建 MakeMKV：{self._makemkv_version}"
             else:
                 self._makemkv_version = ""
                 self._makemkv_error = info or "找不到內建 MakeMKV 元件。"
+                log_msg = f"內建 MakeMKV 不可用（僅加密藍光需要）：{self._makemkv_error}"
 
-        if available:
-            self.append_log(f"已載入內建 MakeMKV：{self._makemkv_version}")
-        else:
-            self.append_log(f"內建 MakeMKV 不可用（僅加密藍光需要）：{self._makemkv_error}")
+        self.append_log(log_msg)
 
     def start_gpu_probe(self) -> None:
         """Probe NVENC encoders in a background thread."""
@@ -296,12 +301,16 @@ class BatchManager:
             )
 
         with self._lock:
+            if self._running:
+                return "目前已有轉檔任務正在進行中。"
             self._jobs = jobs
             self._current_index = -1
             self._current_pass = 0
             self._current_duration = 0.0
             self._current_speed = 0.0
             self._current_file_percent = 0.0
+            self._progress_offset = 0.0
+            self._progress_span = 100.0
             self._success_count = 0
             self._failed_count = 0
             self._summary_text = ""
@@ -341,6 +350,8 @@ class BatchManager:
                 self._current_pass = 0
                 self._current_speed = 0.0
                 self._current_file_percent = 0.0
+                self._progress_offset = 0.0
+                self._progress_span = 100.0
                 job.status = "probing"
                 job.progress = 0.0
                 self._stage_text = f"正在探測 ({idx + 1}/{len(self._jobs)}): {job.display_name}"
@@ -349,8 +360,19 @@ class BatchManager:
                 self._run_makemkv_job(idx, job, settings, gpu_available)
                 continue
 
+            # For mounted read-only ISO direct reads, place default output beside
+            # the original ISO/folder instead of inside the mounted optical drive.
+            output_base_dir: Optional[str] = None
+            if job.bluray_engine == "direct" and job.bluray_source:
+                if os.path.isfile(job.bluray_source):
+                    output_base_dir = os.path.dirname(job.bluray_source)
+                elif os.path.isdir(job.bluray_source):
+                    output_base_dir = job.bluray_source
+
             try:
-                output_path, path_notes = resolve_output_path(job.path, settings)
+                output_path, path_notes = resolve_output_path(
+                    job.path, settings, input_base_dir=output_base_dir
+                )
                 for note in path_notes:
                     self.append_log(note)
             except Exception as exc:
@@ -388,7 +410,7 @@ class BatchManager:
                 self.append_log(note)
 
             if self._is_stop_requested():
-                job.status = "stopped"
+                self._mark_job_stopped(job)
                 break
 
             if error or not video_info:
@@ -468,8 +490,7 @@ class BatchManager:
                         pass
 
             if self._is_stop_requested():
-                job.status = "stopped"
-                job.message = "使用者手動中止轉檔。"
+                self._mark_job_stopped(job)
                 break
 
             if success:
@@ -610,8 +631,7 @@ class BatchManager:
                 self._mkv_runner = None
 
             if self._is_stop_requested():
-                job.status = "stopped"
-                job.message = "使用者手動中止轉檔。"
+                self._mark_job_stopped(job)
                 return
 
             if not ok or not extracted_mkv:
@@ -668,8 +688,7 @@ class BatchManager:
                 progress_span=50.0,
             )
             if self._is_stop_requested():
-                job.status = "stopped"
-                job.message = "使用者手動中止轉檔。"
+                self._mark_job_stopped(job)
                 return
             if success:
                 with self._lock:
@@ -697,27 +716,51 @@ class BatchManager:
     ) -> None:
         """Move MakeMKV's extracted MKV to the final output without re-encoding."""
         if self._is_stop_requested():
-            job.status = "stopped"
-            job.message = "使用者手動中止轉檔。"
+            self._mark_job_stopped(job)
             return
         self.append_log(f"正在輸出 MKV（不二次轉檔）：{output_path}")
+        part_path = f"{output_path}.part"
         try:
-            if os.path.exists(output_path):
-                os.remove(output_path)
-            shutil.move(extracted_mkv, output_path)
+            # Prefer atomic replace on the same filesystem so an existing target
+            # is never deleted before the replacement succeeds.
+            try:
+                os.replace(extracted_mkv, output_path)
+            except OSError as replace_exc:
+                if replace_exc.errno != errno.EXDEV:
+                    raise
+                # Cross-drive fallback: copy in interruptible chunks to a sibling
+                # temp file, then atomically replace the destination.
+                chunk_size = 4 * 1024 * 1024
+                with open(extracted_mkv, "rb") as src, open(part_path, "wb") as dst:
+                    while True:
+                        if self._is_stop_requested():
+                            raise InterruptedError("使用者手動中止轉檔。")
+                        chunk = src.read(chunk_size)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                if self._is_stop_requested():
+                    raise InterruptedError("使用者手動中止轉檔。")
+                os.replace(part_path, output_path)
+        except InterruptedError:
+            try:
+                if os.path.exists(part_path):
+                    os.remove(part_path)
+            except OSError:
+                pass
+            self._mark_job_stopped(job)
+            return
         except OSError as exc:
             try:
-                if os.path.exists(output_path):
-                    os.remove(output_path)
+                if os.path.exists(part_path):
+                    os.remove(part_path)
             except OSError:
                 pass
             msg = f"輸出 MKV 失敗：{exc}"
             self._mark_job_failed(job, msg)
             self.append_log(f"--- 檔案 {job.display_name} 輸出失敗 ---\n{msg}")
-            return
-        if self._is_stop_requested():
-            job.status = "stopped"
-            job.message = "使用者手動中止轉檔。"
             return
         if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
             msg = "輸出 MKV 檔案不存在或為空"
@@ -748,6 +791,8 @@ class BatchManager:
 
             with self._lock:
                 self._current_pass = pass_idx if is_twopass else 0
+                self._progress_offset = progress_offset
+                self._progress_span = progress_span
                 if is_twopass:
                     job.status = "pass1" if pass_idx == 1 else "pass2"
                     self._stage_text = (
@@ -806,6 +851,32 @@ class BatchManager:
             job.message = message.splitlines()[0] if message else "失敗"
             self._failed_count += 1
 
+    def _mark_job_stopped(self, job: JobItem) -> None:
+        with self._lock:
+            job.status = "stopped"
+            job.message = "使用者手動中止轉檔。"
+
+    def reset_for_new_batch(self) -> None:
+        """Reset finished batch state so the wizard can start another batch."""
+        with self._lock:
+            if self._running:
+                return
+            self._jobs = []
+            self._current_index = -1
+            self._current_pass = 0
+            self._current_duration = 0.0
+            self._current_speed = 0.0
+            self._current_file_percent = 0.0
+            self._progress_offset = 0.0
+            self._progress_span = 100.0
+            self._success_count = 0
+            self._failed_count = 0
+            self._finished = False
+            self._interrupted = False
+            self._stop_requested = False
+            self._summary_text = ""
+            self._stage_text = "待命中"
+
     def _finalize_batch(self) -> None:
         self._cleanup_concat_workspace()
         with self._lock:
@@ -861,8 +932,9 @@ class BatchManager:
             return self._stop_requested
 
     def _cleanup_concat_workspace(self) -> None:
-        workspace = self._concat_workspace
-        self._concat_workspace = None
+        with self._lock:
+            workspace = self._concat_workspace
+            self._concat_workspace = None
         if workspace:
             try:
                 remove_concat_workspace(workspace)
@@ -951,13 +1023,28 @@ class BatchManager:
                 and self._current_speed > 0.01
                 and self._current_duration > 0
             ):
+                # Map overall job progress back into the active FFmpeg stage (0..100).
+                if self._progress_span > 0:
+                    local_pct = max(
+                        0.0,
+                        min(
+                            100.0,
+                            ((self._current_file_percent - self._progress_offset) / self._progress_span)
+                            * 100.0,
+                        ),
+                    )
+                else:
+                    local_pct = self._current_file_percent
                 if self._current_pass == 1:
-                    remaining_frac = max(0.0, 1.0 - (self._current_file_percent / 50.0))
+                    remaining_frac = max(0.0, 1.0 - (local_pct / 50.0))
                     eta_sec = (self._current_duration * remaining_frac) / self._current_speed
                     # Rough estimate includes pass 2 as well.
                     eta_sec += self._current_duration / self._current_speed
+                elif self._current_pass == 2:
+                    remaining_frac = max(0.0, (100.0 - local_pct) / 50.0)
+                    eta_sec = (self._current_duration * remaining_frac) / self._current_speed
                 else:
-                    remaining_frac = max(0.0, 1.0 - (self._current_file_percent / 100.0))
+                    remaining_frac = max(0.0, 1.0 - (local_pct / 100.0))
                     eta_sec = (self._current_duration * remaining_frac) / self._current_speed
                 eta_text = format_seconds(eta_sec)
             elif self._finished and not self._interrupted:
