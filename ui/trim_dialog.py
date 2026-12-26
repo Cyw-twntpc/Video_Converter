@@ -157,7 +157,9 @@ def open_trim_dialog(
                                 return
                             paused = await ui.run_javascript(
                                 f"(() => {{ const v = document.getElementById('{video_el_id}'); "
-                                f"if (!v) return true; if (v.paused) {{ v.play(); return false; }} "
+                                f"if (!v) return true; if (v.paused) {{ "
+                                f"const p = v.play(); if (p && typeof p.catch === 'function') p.catch(() => {{}}); "
+                                f"return false; }} "
                                 f"else {{ v.pause(); return true; }} }})()"
                             )
                             state["playing"] = not bool(paused)
@@ -217,17 +219,29 @@ def open_trim_dialog(
                         f"{format_timecode(init_start)} / {format_timecode(safe_duration)}"
                     ).classes("text-xs vc-mono text-slate-300")
 
-        # Hook HTML5 <video> error event to auto-fallback to JPEG frames.
+        # Hook HTML5 <video> error event immediately (and catch already-errored loads)
+        # so fallback to JPEG frames never misses a fast localhost error.
         ui.run_javascript(
             f"""
-            setTimeout(() => {{
-                const v = document.getElementById('{video_el_id}');
-                if (v) {{
-                    v.addEventListener('error', () => {{
-                        v.dispatchEvent(new CustomEvent('video-error', {{ bubbles: true }}));
-                    }}, {{ once: true }});
-                }}
-            }}, 50);
+            (() => {{
+                let attempts = 0;
+                const bind = () => {{
+                    const v = document.getElementById('{video_el_id}');
+                    if (!v) {{
+                        if (attempts++ < 20) requestAnimationFrame(bind);
+                        return;
+                    }}
+                    if (v.dataset.vcErrBound) return;
+                    v.dataset.vcErrBound = '1';
+                    const notify = () => v.dispatchEvent(new CustomEvent('video-error', {{ bubbles: true }}));
+                    if (v.error) {{
+                        notify();
+                        return;
+                    }}
+                    v.addEventListener('error', notify, {{ once: true }});
+                }};
+                bind();
+            }})();
             """
         )
 
@@ -329,6 +343,33 @@ def open_trim_dialog(
                 _seek_to(s_val)
             elif max_changed:
                 _seek_to(e_val)
+
+        def _sync_range_from_inputs(follow: str) -> None:
+            error_label.classes(add="hidden")
+            try:
+                s_val = parse_timecode(start_input.value or "0")
+                e_val = parse_timecode(end_input.value or format_timecode(safe_duration))
+            except ValueError as exc:
+                error_label.set_text(str(exc))
+                error_label.classes(remove="hidden")
+                return
+            if safe_duration > 0:
+                s_val = max(0.0, min(s_val, safe_duration))
+                e_val = max(0.0, min(e_val, safe_duration))
+            if e_val <= s_val:
+                error_label.set_text("結束時間必須大於開始時間。")
+                error_label.classes(remove="hidden")
+                return
+            state["prev_min"] = s_val
+            state["prev_max"] = e_val
+            range_slider.set_value({"min": s_val, "max": e_val})
+            _refresh_length(s_val, e_val)
+            _seek_to(s_val if follow == "start" else e_val)
+
+        start_input.on("blur", lambda: _sync_range_from_inputs("start"))
+        start_input.on("keydown.enter", lambda: _sync_range_from_inputs("start"))
+        end_input.on("blur", lambda: _sync_range_from_inputs("end"))
+        end_input.on("keydown.enter", lambda: _sync_range_from_inputs("end"))
 
         range_slider.on_value_change(_on_range_change)
         _refresh_length(init_start, init_end)

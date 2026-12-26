@@ -429,6 +429,13 @@ def open_subtitle_dialog(
                 style_card.classes(remove="vc-muted-section")
             else:
                 style_card.classes(add="vc-muted-section")
+            # Embedded hard-burn uses libass directly on the container stream,
+            # where timestamp shifting is not applied.
+            offset_unsupported = is_hard and not draft.subtitle_path
+            if offset_unsupported:
+                offset_input.disable()
+            else:
+                offset_input.enable()
             if box_enabled_cb.value:
                 box_color_input.enable()
                 box_opacity_slider.enable()
@@ -462,7 +469,7 @@ def open_subtitle_dialog(
                     f"已更新預覽（{format_timecode(state['preview_time'])}）"
                 )
             except Exception as exc:
-                if seq == state["render_seq"]:
+                if seq == state["render_seq"] and state["open"]:
                     preview_status.set_text(f"預覽失敗：{exc}")
             finally:
                 state["rendering"] = False

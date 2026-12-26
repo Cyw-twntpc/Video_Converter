@@ -107,6 +107,7 @@ class VideoConverterApp:
         self.saved_gpu_preference: bool = self.settings.use_gpu
         self.saved_gpu_encoder: str = self.settings.gpu_encoder
         self._gpu_applied_once = False
+        self._suppress_settings_sync = False
         self._last_log_version = -1
         self._last_finished_notified = False
         self._cached_logs: List[str] = []
@@ -554,7 +555,9 @@ class VideoConverterApp:
             return
 
         existing_map = {
-            os.path.normcase(os.path.abspath(e.path)): e for e in self.draft_entries
+            os.path.normcase(os.path.abspath(e.path)): e
+            for e in self.draft_entries
+            if not e.bluray_engine
         }
         is_ts = self.mode_toggle.value == "ts"
 
@@ -565,8 +568,13 @@ class VideoConverterApp:
             new_entries: List[DraftEntry] = []
             for p in unique_paths:
                 key = os.path.normcase(os.path.abspath(p))
-                if key in existing_map and existing_map[key].duration > 0:
-                    new_entries.append(existing_map[key])
+                cached = existing_map.get(key)
+                if (
+                    cached is not None
+                    and cached.duration > 0
+                    and os.path.isdir(p) == is_ts
+                ):
+                    new_entries.append(cached)
                     continue
 
                 if is_ts:
@@ -894,7 +902,7 @@ class VideoConverterApp:
                                 ).props("outline dense no-caps").classes(
                                     "text-xs px-3 bg-white text-blue-700 border-slate-300"
                                 )
-                                if ts_copy or entry.duration <= 0:
+                                if ts_copy or entry.duration <= 0 or not os.path.isfile(entry.path):
                                     trim_btn.disable()
 
                                 if entry.override.trim_enabled:
@@ -918,16 +926,17 @@ class VideoConverterApp:
 
     def _format_entry_subtitle_summary(self, entry: DraftEntry) -> str:
         ov = entry.override
+        offset_applies = bool(ov.subtitle_path) or ov.subtitle_mode == "soft"
         offset_note = (
             f" ({ov.subtitle_offset:+.1f}s)"
-            if abs(float(ov.subtitle_offset or 0.0)) > 1e-3
+            if offset_applies and abs(float(ov.subtitle_offset or 0.0)) > 1e-3
             else ""
         )
         if ov.subtitle_path:
             mode_label = "硬字幕" if ov.subtitle_mode == "hard" else "軟字幕"
             return f"外掛{mode_label}: {os.path.basename(ov.subtitle_path)}{offset_note}"
         if ov.subtitle_mode == "hard" and ov.burn_embedded_index is not None:
-            return f"硬燒內建 #{ov.burn_embedded_index}{offset_note}"
+            return f"硬燒內建 #{ov.burn_embedded_index}"
         if ov.selected_embedded_indices is not None:
             if not ov.selected_embedded_indices:
                 return "已移除內建字幕"
@@ -1229,6 +1238,9 @@ class VideoConverterApp:
     def _go_step4(self) -> None:
         settings = self._collect_settings()
         valid = [e for e in self.draft_entries if e.selected and not e.error]
+        if not valid:
+            ui.notify("請至少勾選一個有效的項目再繼續。", type="warning")
+            return
         if not self._is_all_makemkv_direct(settings, valid):
             err = validate_bitrate_settings(settings)
             if err:
@@ -1389,10 +1401,13 @@ class VideoConverterApp:
         self.progress_card.set_visibility(show_progress)
 
     def _reset_for_new_batch(self) -> None:
+        self.manager.reset_for_new_batch()
         self.manager.iso_mounts.dismount_all()
+        self.preview_registry.clear()
         self.draft_entries = []
         self._queue_row_keys = []
         self._queue_row_refs = {}
+        self._last_finished_notified = False
         self.queue_container.clear()
         self.input_paths_area.set_value("")
         self.max_unlocked_step = 1
@@ -1406,18 +1421,22 @@ class VideoConverterApp:
     def _collect_settings(self) -> ConversionSettings:
         target_val = self.target_side_input.value
         crf_val = self.crf_input.value
+        minlen_val = self.makemkv_minlen_input.value
         use_gpu = bool(self.use_gpu_cb.value)
         encoder = str(self.gpu_encoder_select.value or self.saved_gpu_encoder or "hevc_nvenc")
+        safe_target = max(144, min(4320, int(target_val))) if target_val is not None else 1080
+        safe_crf = max(0, min(51, int(crf_val))) if crf_val is not None else 18
+        safe_minlen = max(0, min(86400, int(minlen_val))) if minlen_val is not None else 0
         return ConversionSettings(
             mode=str(self.mode_toggle.value or "normal"),
             ts_copy=bool(self.ts_copy_cb.value),
             bluray_engine=str(self.bluray_engine_select.value or "auto"),
             makemkv_temp_dir=(self.makemkv_temp_input.value or "").strip(),
-            makemkv_min_length=int(self.makemkv_minlen_input.value or 0),
+            makemkv_min_length=safe_minlen,
             makemkv_direct_mkv=bool(self.makemkv_direct_cb.value),
             extension=str(self.extension_select.value or ".mp4"),
             keep_res=bool(self.keep_res_cb.value),
-            target_side=int(target_val) if target_val is not None else 1080,
+            target_side=safe_target,
             output_folder=(self.output_folder_input.value or "").strip(),
             keep_subtitles=bool(self.keep_subtitles_cb.value),
             no_overwrite=bool(self.no_overwrite_cb.value),
@@ -1426,7 +1445,7 @@ class VideoConverterApp:
             quality_level=str(self.preset_select.value or "slow"),
             pass_mode=str(self.pass_mode_toggle.value or "single"),
             rate_mode=str(self.rate_mode_toggle.value or "crf"),
-            crf=int(crf_val) if crf_val is not None else 18,
+            crf=safe_crf,
             bitrate_2pass=(self.bitrate_2pass_input.value or "").strip(),
             vbr_target=(self.vbr_target_input.value or "").strip(),
             vbr_min=(self.vbr_min_input.value or "").strip(),
@@ -1437,6 +1456,8 @@ class VideoConverterApp:
         )
 
     def _on_setting_changed(self) -> None:
+        if self._suppress_settings_sync:
+            return
         self.settings = self._collect_settings()
         if self._gpu_applied_once:
             self.saved_gpu_preference = self.settings.use_gpu
@@ -1565,7 +1586,12 @@ class VideoConverterApp:
                 for line in (self.input_paths_area.value or "").splitlines()
                 if line.strip()
             ]
-            if path not in existing:
+            seen = {
+                os.path.normcase(os.path.abspath(p))
+                for p in existing
+                if not p.startswith("disc:")
+            }
+            if os.path.normcase(os.path.abspath(path)) not in seen:
                 existing.append(path)
             self.input_paths_area.set_value("\n".join(existing))
 
@@ -1577,7 +1603,12 @@ class VideoConverterApp:
                 for line in (self.input_paths_area.value or "").splitlines()
                 if line.strip()
             ]
-            if folder not in existing:
+            seen = {
+                os.path.normcase(os.path.abspath(p))
+                for p in existing
+                if not p.startswith("disc:")
+            }
+            if os.path.normcase(os.path.abspath(folder)) not in seen:
                 existing.append(folder)
             self.input_paths_area.set_value("\n".join(existing))
 
@@ -1597,16 +1628,49 @@ class VideoConverterApp:
         if not drives:
             ui.notify("未偵測到可用的光碟機。", type="warning")
             return
-        first_src = drives[0]["source"]
-        existing = [
-            line.strip()
-            for line in (self.input_paths_area.value or "").splitlines()
-            if line.strip()
-        ]
-        if first_src not in existing:
-            existing.append(first_src)
-        self.input_paths_area.set_value("\n".join(existing))
-        ui.notify(f"已加入光碟機：{drives[0]['label']}", type="positive")
+
+        def _append_sources(selected_drives: List[Dict]) -> None:
+            existing = [
+                line.strip()
+                for line in (self.input_paths_area.value or "").splitlines()
+                if line.strip()
+            ]
+            added = 0
+            for d in selected_drives:
+                src = d["source"]
+                if src not in existing:
+                    existing.append(src)
+                    added += 1
+            self.input_paths_area.set_value("\n".join(existing))
+            if added:
+                ui.notify(f"已加入 {added} 台光碟機。", type="positive")
+
+        if len(drives) == 1:
+            _append_sources(drives)
+            return
+
+        selected_map = {d["source"]: True for d in drives}
+        with ui.context.client.layout:
+            dialog = ui.dialog()
+        with dialog, ui.card().classes("p-5 max-w-md w-full gap-3"):
+            ui.label("選擇要加入的光碟機").classes("text-base font-semibold text-slate-900")
+            for d in drives:
+                src = d["source"]
+                ui.checkbox(
+                    d["label"],
+                    value=True,
+                    on_change=lambda ev, s=src: selected_map.__setitem__(s, bool(ev.value)),
+                ).classes("text-xs text-slate-700")
+            with ui.row().classes("w-full justify-end gap-2 mt-2"):
+                ui.button("取消", on_click=dialog.close).props("outline no-caps")
+                ui.button(
+                    "加入所選",
+                    on_click=lambda: (
+                        dialog.close(),
+                        _append_sources([d for d in drives if selected_map.get(d["source"])]),
+                    ),
+                ).props("unelevated no-caps color=primary")
+        dialog.open()
 
     async def _on_browse_output(self) -> None:
         initial = (self.output_folder_input.value or "").strip()
@@ -1729,16 +1793,24 @@ class VideoConverterApp:
             self.gpu_badge_text.set_text(f"NVENC 可用 ({len(snap.usable_gpu_encoders)})")
             self.gpu_retry_btn.enable()
             self.use_gpu_cb.enable()
-            if self.gpu_encoder_select.options != snap.usable_gpu_encoders:
-                self.gpu_encoder_select.set_options(snap.usable_gpu_encoders)
-            if not self._gpu_applied_once and not snap.running:
-                self._gpu_applied_once = True
-                if self.saved_gpu_encoder in snap.usable_gpu_encoders:
-                    self.gpu_encoder_select.set_value(self.saved_gpu_encoder)
-                else:
-                    self.gpu_encoder_select.set_value(snap.usable_gpu_encoders[0])
-                self.use_gpu_cb.set_value(self.saved_gpu_preference)
-                self._sync_ui_state()
+            # Suppress synchronous on_change callbacks during programmatic GPU sync
+            # so saved_gpu_preference is never overwritten by the initial False state.
+            self._suppress_settings_sync = True
+            try:
+                if self.gpu_encoder_select.options != snap.usable_gpu_encoders:
+                    self.gpu_encoder_select.set_options(snap.usable_gpu_encoders)
+                if not self._gpu_applied_once and not snap.running:
+                    target_encoder = (
+                        self.saved_gpu_encoder
+                        if self.saved_gpu_encoder in snap.usable_gpu_encoders
+                        else snap.usable_gpu_encoders[0]
+                    )
+                    self.gpu_encoder_select.set_value(target_encoder)
+                    self.use_gpu_cb.set_value(self.saved_gpu_preference)
+                    self._gpu_applied_once = True
+                    self._sync_ui_state()
+            finally:
+                self._suppress_settings_sync = False
         else:
             self.gpu_badge.classes(
                 replace="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full "
@@ -1747,11 +1819,15 @@ class VideoConverterApp:
             self.gpu_badge_dot.classes(replace="w-2 h-2 rounded-full bg-rose-500")
             self.gpu_badge_text.set_text("NVENC 不可用 (CPU)")
             self.gpu_retry_btn.enable()
-            self.use_gpu_cb.set_value(False)
-            self.use_gpu_cb.disable()
-            if not self._gpu_applied_once:
-                self._gpu_applied_once = True
-                self._sync_ui_state()
+            self._suppress_settings_sync = True
+            try:
+                self.use_gpu_cb.set_value(False)
+                self.use_gpu_cb.disable()
+                if not self._gpu_applied_once:
+                    self._gpu_applied_once = True
+                    self._sync_ui_state()
+            finally:
+                self._suppress_settings_sync = False
 
         # MakeMKV detection status inside Blu-ray / ISO panel
         if snap.makemkv_probing:
@@ -1857,7 +1933,8 @@ class VideoConverterApp:
             version, lines = self.manager.get_logs()
             self._last_log_version = version
             self._cached_logs = lines
-            self._render_logs()
+            if self.log_dialog and self.log_dialog.value:
+                self._render_logs()
 
         if snap.finished and not self._last_finished_notified and snap.summary_text:
             self._last_finished_notified = True
