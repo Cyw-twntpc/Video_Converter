@@ -26,6 +26,37 @@ _PRGV_RE = re.compile(r"^PRGV:(\d+),(\d+),(\d+)")
 _MAKEMKV_TEMP_PREFIX = "video_converter_makemkv_"
 _MAKEMKV_REG_PATH = r"Software\MakeMKV"
 
+# MakeMKV MSG codes that are informational and must not be treated as errors.
+_MAKEMKV_BENIGN_MSG_CODES = {
+    "1005",  # Application started / version banner
+    "3007",  # Using direct disc access mode
+    "3025",  # Title skipped because it is shorter than --minlength
+    "3305",  # AACS directory absent, assuming unencrypted disc
+    "3307",  # Title added
+    "5011",  # Operation completed successfully
+    "5042",  # No usable optical drive found (expected for ISO/file input)
+}
+_MAKEMKV_MIN_LENGTH_MSG_CODE = "3025"
+
+# Substrings that indicate real MakeMKV failures (English and Chinese output).
+# The benign "AACS directory does not exist / 假設為未加密光盤" notice is excluded.
+_MAKEMKV_ERROR_KEYWORDS = (
+    "error",
+    "failed",
+    "fail",
+    "evaluation period has expired",
+    "version is too old",
+    "volume key is unknown",
+    "corrupt",
+    "失败",
+    "錯誤",
+    "错误",
+    "無法",
+    "无法",
+    "過期",
+    "过期",
+)
+
 # Standard MakeMKV TINFO attribute IDs (from robot-mode specification).
 _TINFO_NAME = 2
 _TINFO_CHAPTER_COUNT = 8
@@ -279,20 +310,11 @@ def parse_makemkv_info_output(output: str, source: str) -> Tuple[List[BlurayTitl
         elif line.startswith("MSG:"):
             fields = _parse_csv_fields(line[4:])
             if len(fields) >= 4:
+                if fields[0] in _MAKEMKV_BENIGN_MSG_CODES:
+                    continue
                 text = fields[3]
                 lower = text.lower()
-                if any(
-                    kw in lower
-                    for kw in (
-                        "error",
-                        "failed",
-                        "evaluation period has expired",
-                        "version is too old",
-                        "volume key is unknown",
-                        "aacs",
-                        "corrupt",
-                    )
-                ):
+                if any(kw in lower for kw in _MAKEMKV_ERROR_KEYWORDS):
                     errors.append(text)
 
     titles: List[BlurayTitle] = []
@@ -315,10 +337,10 @@ def parse_makemkv_info_output(output: str, source: str) -> Tuple[List[BlurayTitl
     return titles, errors
 
 
-def scan_makemkv_titles(
-    exe_path: str, source: str, min_length: int = 300
-) -> Tuple[List[BlurayTitle], Optional[str]]:
-    """Run ``makemkvcon info -r`` and return discovered titles."""
+def _run_makemkv_info(
+    exe_path: str, source: str, min_length: int
+) -> Tuple[str, Optional[str]]:
+    """Run robot-mode ``info`` and return ``(stdout, timeout_or_exec_error)``."""
     cmd = [
         exe_path,
         "-r",
@@ -340,15 +362,54 @@ def scan_makemkv_titles(
             creationflags=_CREATE_NO_WINDOW,
         )
     except subprocess.TimeoutExpired:
-        return [], "MakeMKV 掃描逾時，請確認光碟或 ISO 檔案正常。"
+        return "", "MakeMKV 掃描逾時，請確認光碟或 ISO 檔案正常。"
     except Exception as exc:
-        return [], f"執行 MakeMKV 掃描失敗：{exc}"
+        return "", f"執行 MakeMKV 掃描失敗：{exc}"
+    return result.stdout, None
 
-    titles, errors = parse_makemkv_info_output(result.stdout, source)
-    if not titles:
-        msg = errors[-1] if errors else "MakeMKV 未找到符合條件的標題（可嘗試調低最小片長）。"
-        return [], msg
-    return titles, None
+
+def _titles_skipped_by_min_length(output: str) -> bool:
+    """Return True when MakeMKV skipped titles only because of ``--minlength``."""
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if line.startswith("MSG:"):
+            fields = _parse_csv_fields(line[4:])
+            if fields and fields[0] == _MAKEMKV_MIN_LENGTH_MSG_CODE:
+                return True
+    lower = output.lower()
+    return "minimum length" in lower or "最小长度" in output or "最小長度" in output
+
+
+def scan_makemkv_titles(
+    exe_path: str, source: str, min_length: int = 300
+) -> Tuple[List[BlurayTitle], Optional[str]]:
+    """Run ``makemkvcon info -r`` and return discovered titles.
+
+    When the minimum-length filter skips every title (for example a short
+    main feature/test disc), retry once without the filter so the disc is
+    still selectable.
+    """
+    requested = max(0, int(min_length))
+    stdout, run_error = _run_makemkv_info(exe_path, source, requested)
+    if run_error:
+        return [], run_error
+    titles, errors = parse_makemkv_info_output(stdout, source)
+    if titles:
+        return titles, None
+
+    if requested > 0 and _titles_skipped_by_min_length(stdout):
+        # MakeMKV follows up skipped titles with a misleading MSG:5010
+        # "failed to open disc" line; ignore errors from the filtered pass.
+        stdout, run_error = _run_makemkv_info(exe_path, source, 0)
+        if run_error:
+            return [], run_error
+        titles, errors = parse_makemkv_info_output(stdout, source)
+        if titles:
+            return titles, None
+
+    if errors:
+        return [], errors[-1]
+    return [], "MakeMKV 未找到符合條件的標題（可嘗試調低最小片長）。"
 
 
 def format_makemkv_source(path_or_disc: str) -> str:

@@ -626,6 +626,16 @@ class VideoConverterApp:
                         titles, has_aacs = await run.io_bound(
                             inspect_bdmv_root, mount_root, True, min_len, 12
                         )
+                        if not titles and min_len > 0:
+                            # A short main feature/test disc can be hidden by the
+                            # minimum-length filter; fall back to showing all titles.
+                            titles, has_aacs = await run.io_bound(
+                                inspect_bdmv_root, mount_root, True, 0, 12
+                            )
+                            if titles:
+                                self.manager.append_log(
+                                    f"找不到片長至少 {min_len} 秒的標題，已改為顯示全部標題。"
+                                )
                         if titles:
                             for t_idx, title in enumerate(titles):
                                 info, err = await run.io_bound(get_video_info, title.source_ref)
@@ -699,6 +709,10 @@ class VideoConverterApp:
                             )
                         )
                         continue
+                    if min_len > 0 and all(t.duration < min_len for t in titles):
+                        self.manager.append_log(
+                            f"找不到片長至少 {min_len} 秒的標題，已改為顯示全部標題。"
+                        )
                     for t_idx, title in enumerate(titles):
                         new_entries.append(
                             DraftEntry(
