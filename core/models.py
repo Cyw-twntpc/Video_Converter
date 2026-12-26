@@ -67,6 +67,7 @@ class ConversionSettings:
     bluray_engine: str = "auto"  # "auto" | "makemkv" | "direct"
     makemkv_temp_dir: str = ""
     makemkv_min_length: int = 300  # seconds; 0 shows all titles
+    makemkv_direct_mkv: bool = False  # MakeMKV output copied straight to .mkv without re-encode
     extension: str = ".mp4"
     keep_res: bool = True
     target_side: int = 1080

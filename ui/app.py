@@ -163,6 +163,8 @@ class VideoConverterApp:
         # Step 3 widgets
         self.output_folder_input = None
         self.extension_select = None
+        self.makemkv_direct_row = None
+        self.makemkv_direct_cb = None
         self.no_overwrite_cb = None
         self.avi_warning_banner = None
         self.encode_card = None
@@ -385,6 +387,8 @@ class VideoConverterApp:
 
         if step == 2:
             self._render_file_list()
+        elif step == 3:
+            self._sync_ui_state()
         elif step == 4:
             self._render_confirm_summary()
             self._sync_step4_visibility()
@@ -847,7 +851,7 @@ class VideoConverterApp:
                     # Bottom row: subtitle & trim controls
                     if not entry.error and entry.bluray_engine == "makemkv":
                         ui.label(
-                            "提示：加密藍光將於轉檔階段 1 由 MakeMKV 解封裝為暫存 MKV 後，再套用全域編碼設定。"
+                            "提示：MakeMKV 會先解封裝為暫存 MKV；可在下一步選擇直接輸出 MKV（不二次轉檔）或套用全域編碼設定。"
                         ).classes("text-xs text-slate-500")
                     elif not entry.error:
                         with ui.row().classes("w-full items-center gap-3 flex-wrap pt-1"):
@@ -1016,6 +1020,19 @@ class VideoConverterApp:
                         value=self.settings.no_overwrite,
                         on_change=self._on_setting_changed,
                     ).classes("text-xs text-slate-700")
+
+            with ui.element("div").classes(
+                "w-full rounded-lg bg-cyan-50 border border-cyan-200 px-3.5 py-2 "
+                "flex flex-wrap items-center justify-between gap-2"
+            ) as self.makemkv_direct_row:
+                self.makemkv_direct_cb = ui.checkbox(
+                    "MakeMKV 解封裝後直接輸出 MKV（不二次轉檔）",
+                    value=self.settings.makemkv_direct_mkv,
+                    on_change=self._on_setting_changed,
+                ).classes("text-xs text-cyan-900 font-medium")
+                ui.label(
+                    "僅套用 MakeMKV 項目；略過解析度、編碼與輸出格式設定"
+                ).classes("text-xs text-cyan-700")
 
             with ui.element("div").classes(
                 "w-full rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-2 text-xs text-amber-800"
@@ -1211,10 +1228,12 @@ class VideoConverterApp:
 
     def _go_step4(self) -> None:
         settings = self._collect_settings()
-        err = validate_bitrate_settings(settings)
-        if err:
-            ui.notify(err, type="warning")
-            return
+        valid = [e for e in self.draft_entries if e.selected and not e.error]
+        if not self._is_all_makemkv_direct(settings, valid):
+            err = validate_bitrate_settings(settings)
+            if err:
+                ui.notify(err, type="warning")
+                return
         self.max_unlocked_step = max(self.max_unlocked_step, 4)
         self._show_step(4)
 
@@ -1308,6 +1327,10 @@ class VideoConverterApp:
         sub_count = sum(1 for e in valid if e.override.subtitle_path)
         trim_count = sum(1 for e in valid if e.override.trim_enabled)
         mkv_count = sum(1 for e in valid if e.bluray_engine == "makemkv")
+        other_count = len(valid) - mkv_count
+        direct_mkv = bool(settings.makemkv_direct_mkv and mkv_count > 0)
+        all_direct = self._is_all_makemkv_direct(settings, valid)
+
         encoder_desc = (
             "TS 直接複製（不重編碼）"
             if settings.is_ts_stream_copy()
@@ -1317,16 +1340,39 @@ class VideoConverterApp:
                 else "libx264 (CPU)"
             )
         )
-        if mkv_count:
+        if direct_mkv:
+            if all_direct:
+                encoder_desc = (
+                    f"MakeMKV 解封裝 ({mkv_count} 項) → 直接輸出 MKV（不二次轉檔）"
+                )
+            else:
+                encoder_desc = (
+                    f"MakeMKV 解封裝 ({mkv_count} 項) → 直接輸出 MKV；"
+                    f"其餘 {other_count} 項 → {encoder_desc}"
+                )
+        elif mkv_count:
             encoder_desc = f"MakeMKV 解封裝 ({mkv_count} 項) → {encoder_desc}"
-        res_desc = "維持原始解析度" if settings.keep_res else f"短邊 {settings.target_side}px"
+
+        if all_direct:
+            format_desc = ".mkv（MakeMKV 直接輸出）"
+        elif direct_mkv:
+            format_desc = f"{settings.extension}（MakeMKV 項目直接輸出 .mkv）"
+        else:
+            format_desc = settings.extension
+
+        if all_direct:
+            res_desc = "原始解析度（MakeMKV 直接輸出）"
+        else:
+            res_desc = "維持原始解析度" if settings.keep_res else f"短邊 {settings.target_side}px"
+            if direct_mkv:
+                res_desc += "（MakeMKV 項目維持原始解析度）"
         out_desc = settings.output_folder or "原目錄子資料夾"
 
         self.confirm_summary_container.clear()
         with self.confirm_summary_container:
             for label, val in [
                 ("待處理檔案數", f"{len(valid)} 個（外掛字幕 {sub_count}、裁剪 {trim_count}）"),
-                ("輸出格式", settings.extension),
+                ("輸出格式", format_desc),
                 ("輸出位置", out_desc),
                 ("編碼器", encoder_desc),
                 ("解析度", res_desc),
@@ -1368,6 +1414,7 @@ class VideoConverterApp:
             bluray_engine=str(self.bluray_engine_select.value or "auto"),
             makemkv_temp_dir=(self.makemkv_temp_input.value or "").strip(),
             makemkv_min_length=int(self.makemkv_minlen_input.value or 0),
+            makemkv_direct_mkv=bool(self.makemkv_direct_cb.value),
             extension=str(self.extension_select.value or ".mp4"),
             keep_res=bool(self.keep_res_cb.value),
             target_side=int(target_val) if target_val is not None else 1080,
@@ -1403,6 +1450,17 @@ class VideoConverterApp:
             self.manager.append_log(f"警告：無法儲存設定檔 settings.json：{exc}")
         self._sync_ui_state()
 
+    @staticmethod
+    def _is_all_makemkv_direct(
+        settings: ConversionSettings, entries: List[DraftEntry]
+    ) -> bool:
+        """Return True when every selected entry is a direct-output MakeMKV job."""
+        return (
+            bool(settings.makemkv_direct_mkv)
+            and bool(entries)
+            and all(e.bluray_engine == "makemkv" for e in entries)
+        )
+
     def _sync_ui_state(self) -> None:
         mode = self.mode_toggle.value
         is_ts = mode == "ts"
@@ -1425,10 +1483,26 @@ class VideoConverterApp:
             self.input_label.set_text("輸入影片（每行一個完整路徑）")
             self.browse_btn.set_text("選擇影片檔案...")
 
-        is_avi = (self.extension_select.value or "").lower() == ".avi"
-        self.avi_warning_banner.set_visibility(is_avi)
+        selected_valid = [e for e in self.draft_entries if e.selected and not e.error]
+        has_makemkv = any(e.bluray_engine == "makemkv" for e in selected_valid)
+        if self.makemkv_direct_row is not None:
+            self.makemkv_direct_row.set_visibility(has_makemkv)
+        direct_mkv = bool(self.makemkv_direct_cb.value) if self.makemkv_direct_cb else False
+        all_makemkv_direct = bool(
+            has_makemkv
+            and direct_mkv
+            and all(e.bluray_engine == "makemkv" for e in selected_valid)
+        )
 
-        if ts_copy:
+        is_avi = (self.extension_select.value or "").lower() == ".avi"
+        self.avi_warning_banner.set_visibility(is_avi and not all_makemkv_direct)
+        if self.extension_select is not None:
+            if all_makemkv_direct:
+                self.extension_select.disable()
+            else:
+                self.extension_select.enable()
+
+        if ts_copy or all_makemkv_direct:
             self.encode_card.classes(add="vc-muted-section")
             self.rate_card.classes(add="vc-muted-section")
         else:
@@ -1571,7 +1645,11 @@ class VideoConverterApp:
             ui.notify("沒有可轉檔的有效檔案。", type="warning")
             return
 
-        warning = container_compatibility_warning(settings)
+        warning = (
+            None
+            if self._is_all_makemkv_direct(settings, valid)
+            else container_compatibility_warning(settings)
+        )
         if warning:
             with ui.dialog() as dialog, ui.card().classes("p-5 max-w-md"):
                 ui.label("格式相容性提醒").classes("text-base font-semibold text-slate-900")

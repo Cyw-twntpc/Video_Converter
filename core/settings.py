@@ -86,6 +86,9 @@ def load_settings(path: str = SETTINGS_FILE) -> ConversionSettings:
         makemkv_min_length=_coerce_int(
             raw.get("makemkv_min_length"), defaults.makemkv_min_length, 0, 86400
         ),
+        makemkv_direct_mkv=_coerce_bool(
+            raw.get("makemkv_direct_mkv"), defaults.makemkv_direct_mkv
+        ),
         extension=extension,
         keep_res=_coerce_bool(raw.get("keep_res"), defaults.keep_res),
         target_side=_coerce_int(raw.get("target_side"), defaults.target_side, 144, 4320),

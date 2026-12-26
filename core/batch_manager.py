@@ -228,10 +228,6 @@ class BatchManager:
             if self._running:
                 return "目前已有轉檔任務正在進行中。"
 
-        validation_error = validate_bitrate_settings(settings)
-        if validation_error:
-            return validation_error
-
         cleaned_items: List[Tuple[str, FileOverride, Dict]] = []
         for idx, path in enumerate(raw_paths):
             stripped = path.strip()
@@ -270,6 +266,15 @@ class BatchManager:
 
         if not input_items:
             return "請選擇至少一個有效的輸入檔案或資料夾！"
+
+        # Skip bitrate validation only when every job is a direct MakeMKV copy.
+        needs_encode = not settings.makemkv_direct_mkv or any(
+            spec.get("bluray_engine") != "makemkv" for _, _, spec in input_items
+        )
+        if needs_encode:
+            validation_error = validate_bitrate_settings(settings)
+            if validation_error:
+                return validation_error
 
         jobs: List[JobItem] = []
         for i, (p, ov, spec) in enumerate(input_items):
@@ -486,18 +491,27 @@ class BatchManager:
         notes: List[str] = []
         raw_name = os.path.splitext(job.display_name)[0]
         safe_name = re.sub(r'[<>:"/\\|?*]+', "_", raw_name).strip(" .") or f"title_{job.bluray_title_id or 0}"
-        ext = settings.extension
+        direct_mkv = bool(settings.makemkv_direct_mkv)
+        ext = ".mkv" if direct_mkv else settings.extension
 
         manual_dir = (settings.output_folder or "").strip()
         if manual_dir:
             out_dir = manual_dir
         elif job.bluray_source.startswith("iso:"):
             iso_path = job.bluray_source[4:]
-            res_str = "original" if settings.keep_res else f"{settings.target_side}p"
+            res_str = (
+                "original"
+                if settings.keep_res or direct_mkv
+                else f"{settings.target_side}p"
+            )
             out_dir = os.path.join(os.path.dirname(iso_path), res_str)
         elif job.bluray_source.startswith("file:"):
             src_dir = job.bluray_source[5:]
-            res_str = "original" if settings.keep_res else f"{settings.target_side}p"
+            res_str = (
+                "original"
+                if settings.keep_res or direct_mkv
+                else f"{settings.target_side}p"
+            )
             out_dir = os.path.join(src_dir, res_str)
         else:
             out_dir = os.path.join(os.path.expanduser("~"), "Videos", "VideoConverter")
@@ -536,8 +550,10 @@ class BatchManager:
             self._mark_job_failed(job, msg)
             return
 
+        direct_mkv = bool(settings.makemkv_direct_mkv)
         job.output_path = output_path
-        self.append_log(f"--- 開始處理 (MakeMKV): {job.display_name} ---")
+        mode_label = "MakeMKV 直接輸出 MKV" if direct_mkv else "MakeMKV"
+        self.append_log(f"--- 開始處理 ({mode_label}): {job.display_name} ---")
 
         workspace: Optional[str] = None
         temp_sub_files: List[str] = []
@@ -547,7 +563,8 @@ class BatchManager:
             if job.bluray_size_bytes > 0:
                 try:
                     free_bytes = shutil.disk_usage(workspace).free
-                    if free_bytes < job.bluray_size_bytes * 1.1:
+                    needed = 1.05 if direct_mkv else 1.1
+                    if free_bytes < job.bluray_size_bytes * needed:
                         free_gb = free_bytes / (1024 ** 3)
                         need_gb = job.bluray_size_bytes / (1024 ** 3)
                         self.append_log(
@@ -559,13 +576,21 @@ class BatchManager:
             with self._lock:
                 job.status = "ripping"
                 job.progress = 0.0
-                self._stage_text = (
-                    f"階段 1/2 MakeMKV 解封裝 ({idx + 1}/{len(self._jobs)}): {job.display_name}"
-                )
+                if direct_mkv:
+                    self._stage_text = (
+                        f"MakeMKV 解封裝並直接輸出 MKV ({idx + 1}/{len(self._jobs)}): {job.display_name}"
+                    )
+                else:
+                    self._stage_text = (
+                        f"階段 1/2 MakeMKV 解封裝 ({idx + 1}/{len(self._jobs)}): {job.display_name}"
+                    )
 
             def _on_rip_progress(pct: float) -> None:
                 with self._lock:
-                    mapped = max(0.0, min(50.0, pct * 0.5))
+                    if direct_mkv:
+                        mapped = max(0.0, min(100.0, pct))
+                    else:
+                        mapped = max(0.0, min(50.0, pct * 0.5))
                     self._current_file_percent = mapped
                     job.progress = mapped
 
@@ -611,9 +636,14 @@ class BatchManager:
                 job.height = int(video_info.get("height") or 0)
                 job.codec = str(video_info.get("codec") or "")
                 self._current_duration = effective_duration
-                self._stage_text = (
-                    f"階段 2/2 FFmpeg 轉檔 ({idx + 1}/{len(self._jobs)}): {job.display_name}"
-                )
+                if not direct_mkv:
+                    self._stage_text = (
+                        f"階段 2/2 FFmpeg 轉檔 ({idx + 1}/{len(self._jobs)}): {job.display_name}"
+                    )
+
+            if direct_mkv:
+                self._finish_makemkv_direct_output(job, extracted_mkv, output_path)
+                return
 
             commands, notes = build_encode_commands(
                 input_path=extracted_mkv,
@@ -661,6 +691,46 @@ class BatchManager:
                 except OSError:
                     pass
             remove_makemkv_workspace(workspace)
+
+    def _finish_makemkv_direct_output(
+        self, job: JobItem, extracted_mkv: str, output_path: str
+    ) -> None:
+        """Move MakeMKV's extracted MKV to the final output without re-encoding."""
+        if self._is_stop_requested():
+            job.status = "stopped"
+            job.message = "使用者手動中止轉檔。"
+            return
+        self.append_log(f"正在輸出 MKV（不二次轉檔）：{output_path}")
+        try:
+            if os.path.exists(output_path):
+                os.remove(output_path)
+            shutil.move(extracted_mkv, output_path)
+        except OSError as exc:
+            try:
+                if os.path.exists(output_path):
+                    os.remove(output_path)
+            except OSError:
+                pass
+            msg = f"輸出 MKV 失敗：{exc}"
+            self._mark_job_failed(job, msg)
+            self.append_log(f"--- 檔案 {job.display_name} 輸出失敗 ---\n{msg}")
+            return
+        if self._is_stop_requested():
+            job.status = "stopped"
+            job.message = "使用者手動中止轉檔。"
+            return
+        if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
+            msg = "輸出 MKV 檔案不存在或為空"
+            self._mark_job_failed(job, msg)
+            self.append_log(f"--- 檔案 {job.display_name} 輸出失敗 ---\n{msg}")
+            return
+        with self._lock:
+            job.status = "success"
+            job.progress = 100.0
+            job.message = "完成（直接輸出 MKV）"
+            self._current_file_percent = 100.0
+            self._success_count += 1
+        self.append_log(f"--- 檔案 {job.display_name} 直接輸出 MKV 成功 ---")
 
     def _execute_commands(
         self,
@@ -816,6 +886,8 @@ class BatchManager:
         """Build a compact human-readable settings summary for one queue card."""
         if settings.is_ts_stream_copy() and not bluray_engine:
             return f"TS 直接複製 · {settings.extension}"
+        if bluray_engine == "makemkv" and settings.makemkv_direct_mkv:
+            return "MakeMKV · 直接輸出 MKV（不二次轉檔）"
 
         parts: List[str] = []
         if bluray_engine == "makemkv":
