@@ -14,9 +14,13 @@ def get_bundled_or_system_cmd(name: str) -> str:
     """Resolve command path for PyInstaller bundle or system PATH."""
     if getattr(sys, "frozen", False):
         base = sys._MEIPASS  # type: ignore[attr-defined]
-        candidate = os.path.join(base, name)
-        if os.path.isfile(candidate):
-            return candidate
+        candidates = [name]
+        if sys.platform == "win32" and not name.lower().endswith(".exe"):
+            candidates.insert(0, f"{name}.exe")
+        for candidate_name in candidates:
+            candidate = os.path.join(base, candidate_name)
+            if os.path.isfile(candidate):
+                return candidate
     return name
 
 
@@ -176,7 +180,13 @@ def get_video_info(video_path: str):
             None,
         )
         subtitle_streams = [
-            {"index": int(s["index"]), "codec": s.get("codec_name")}
+            {
+                "index": int(s["index"]),
+                "codec": s.get("codec_name") or "",
+                "language": (s.get("tags") or {}).get("language") or "",
+                "title": (s.get("tags") or {}).get("title") or "",
+                "default": bool((s.get("disposition") or {}).get("default", 0)),
+            }
             for s in data.get("streams", [])
             if s.get("codec_type") == "subtitle" and "index" in s
         ]
