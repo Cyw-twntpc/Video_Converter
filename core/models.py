@@ -68,6 +68,16 @@ class ConversionSettings:
     makemkv_temp_dir: str = ""
     makemkv_min_length: int = 300  # seconds; 0 shows all titles
     makemkv_direct_mkv: bool = False  # MakeMKV output copied straight to .mkv without re-encode
+    fix_timeline: bool = False  # Repair PTS/DTS, zero start offset, avoid negative timestamps
+    force_cfr: bool = False  # Enforce constant frame rate when re-encoding
+    cfr_fps: str = ""  # Optional target FPS for CFR (e.g. "30", "29.97", "24000/1001")
+    optimize_seek: bool = False  # Short GOP + Closed GOP / forced IDR for clean scrubbing
+    gop_seconds: float = 2.0  # Max keyframe interval in seconds when optimize_seek is enabled
+    gop_warn_seconds: float = 4.0  # Diagnostics threshold for flagging long GOP
+    remove_freeze: bool = False  # Auto-detect and remove frozen segments during re-encode
+    freeze_noise: float = 0.001  # freezedetect noise tolerance (0..1)
+    freeze_duration: float = 2.0  # Minimum frozen duration in seconds
+    freeze_keep_margin: float = 0.0  # Seconds to retain at the start of each frozen segment
     extension: str = ".mp4"
     keep_res: bool = True
     target_side: int = 1080
@@ -119,9 +129,98 @@ class SubtitleStyle:
 
 
 @dataclass
-class FileOverride:
-    """Per-file subtitle and single-segment trim settings."""
+class EncodingProfile:
+    """Reusable encoding card used on Step 3 for drag-and-drop batch grouping."""
 
+    id: str
+    name: str
+    is_copy: bool = False
+    color: str = "#2563eb"
+    description: str = ""
+    is_builtin: bool = False
+    use_gpu: bool = True
+    gpu_encoder: str = "hevc_nvenc"
+    quality_level: str = DEFAULT_QUALITY_LEVEL
+    pass_mode: str = "single"  # "single" | "twopass"
+    rate_mode: str = "crf"  # "crf" | "vbr"
+    crf: int = 20
+    bitrate_2pass: str = "5M"
+    vbr_target: str = "5M"
+    vbr_min: str = "3M"
+    vbr_max: str = "7M"
+    vbr_buf: str = "14M"
+    crf_maxrate: str = "0M"
+    crf_bufsize: str = "0M"
+    keep_res: bool = True
+    target_side: int = 1080
+    gop_seconds: float = 2.0
+    extension_override: str = ""  # "" = follow global Step 1 extension
+
+
+def default_encoding_profiles() -> List[EncodingProfile]:
+    """Return the built-in encoding cards shown on Step 3."""
+    return [
+        EncodingProfile(
+            id="copy",
+            name="免重新編碼（直接複製）",
+            is_copy=True,
+            color="#059669",
+            description="不重編影像、零畫質損失、速度最快",
+            is_builtin=True,
+            use_gpu=False,
+        ),
+        EncodingProfile(
+            id="gpu_balanced",
+            name="GPU 均衡推薦",
+            is_copy=False,
+            color="#2563eb",
+            description="日常轉檔與修復問題的預設組",
+            is_builtin=True,
+            use_gpu=True,
+            gpu_encoder="hevc_nvenc",
+            quality_level="slow",
+            crf=20,
+            keep_res=True,
+            gop_seconds=2.0,
+        ),
+        EncodingProfile(
+            id="gpu_hq",
+            name="高畫質壓縮",
+            is_copy=False,
+            color="#7c3aed",
+            description="保留 4K 與高碼率細節（檔案較大）",
+            is_builtin=True,
+            use_gpu=True,
+            gpu_encoder="hevc_nvenc",
+            quality_level="slow",
+            crf=17,
+            keep_res=True,
+            gop_seconds=2.0,
+        ),
+    ]
+
+
+@dataclass
+class FreezeSegment:
+    """One detected frozen video interval (seconds in source timeline)."""
+
+    start: float
+    end: float
+    duration: float
+    remove: bool = True
+
+
+@dataclass
+class FileOverride:
+    """Per-file stream-copy, repair, profile assignment, subtitle, and trim settings."""
+
+    stream_copy: bool = False  # Copy video/compatible streams without re-encoding
+    profile_id: str = ""  # Assigned Step 3 EncodingProfile.id ("" = default rules)
+    merge_group_id: str = ""  # Shared non-empty id binds adjacent videos into one output file
+    fix_timeline: Optional[bool] = None  # None = follow global settings
+    force_cfr: Optional[bool] = None
+    cfr_fps: str = ""  # Per-file CFR target FPS ("" = follow global / auto)
+    optimize_seek: Optional[bool] = None  # Short GOP + Closed GOP / forced IDR
     subtitle_path: str = ""
     subtitle_mode: str = "soft"  # "soft" (mux/keep) | "hard" (burn-in)
     # None = follow global keep_subtitles; [] = drop all; [idx...] = keep specific streams
@@ -134,6 +233,8 @@ class FileOverride:
     trim_enabled: bool = False
     trim_start: float = 0.0
     trim_end: Optional[float] = None
+    # None = follow global remove_freeze setting; [] = keep all; [FreezeSegment...] = explicit cuts
+    freeze_segments: Optional[List[FreezeSegment]] = None
 
 
 @dataclass
@@ -173,6 +274,10 @@ class JobItem:
     bluray_engine: str = ""  # "" | "makemkv" | "direct"
     bluray_title_id: Optional[int] = None
     bluray_size_bytes: int = 0
+    profile_name: str = ""
+    profile_color: str = ""
+    merge_paths: List[str] = field(default_factory=list)  # Ordered inputs when merging >=2 files
+    merge_overrides: List[FileOverride] = field(default_factory=list)
 
 
 @dataclass

@@ -12,12 +12,25 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from core.ffmpeg_builder import (
+    apply_profile_to_settings,
     build_encode_commands,
+    build_stream_copy_command,
     build_ts_stream_copy_command,
     compute_effective_duration,
     make_unique_output_path,
+    resolve_effective_override_flags,
     resolve_output_path,
     validate_bitrate_settings,
+)
+from core.freeze import (
+    compute_keep_intervals,
+    compute_kept_duration,
+    count_active_freeze_segments,
+    detect_frozen_segments,
+)
+from core.merge import (
+    build_merge_encode_commands,
+    build_merge_stream_copy_command,
 )
 from core.iso_mount import IsoMountManager
 from core.makemkv import (
@@ -31,12 +44,14 @@ from core.models import (
     MAX_LOG_LINES,
     BatchSnapshot,
     ConversionSettings,
+    EncodingProfile,
     FileOverride,
     JobItem,
 )
 from core.runner import FFmpegRunner
 from utils.ffmpeg import (
     build_concat_list_file,
+    build_concat_list_from_paths,
     cleanup_stale_concat_workspaces,
     create_concat_workspace,
     detect_gpu_encoders,
@@ -103,6 +118,7 @@ class BatchManager:
         self._failed_count = 0
         self._summary_text = ""
         self._concat_workspace: Optional[str] = None
+        self._profiles_by_id: Dict[str, EncodingProfile] = {}
 
     # ------------------------------------------------------------------
     # Logging
@@ -224,6 +240,7 @@ class BatchManager:
         settings: ConversionSettings,
         overrides: Optional[List[FileOverride]] = None,
         bluray_specs: Optional[List[Dict]] = None,
+        profiles: Optional[List[EncodingProfile]] = None,
     ) -> Optional[str]:
         """Validate inputs and start a background batch job.
 
@@ -272,20 +289,46 @@ class BatchManager:
         if not input_items:
             return "請選擇至少一個有效的輸入檔案或資料夾！"
 
-        # Skip bitrate validation only when every job is a direct MakeMKV copy.
-        needs_encode = not settings.makemkv_direct_mkv or any(
-            spec.get("bluray_engine") != "makemkv" for _, _, spec in input_items
-        )
-        if needs_encode:
-            validation_error = validate_bitrate_settings(settings)
-            if validation_error:
-                return validation_error
+        profiles_by_id: Dict[str, EncodingProfile] = {
+            p.id: copy.deepcopy(p) for p in (profiles or [])
+        }
+
+        def _job_settings_and_copy(ov: FileOverride, spec: Dict) -> Tuple[ConversionSettings, bool, Optional[EncodingProfile]]:
+            prof = profiles_by_id.get(ov.profile_id) if ov.profile_id else None
+            eff_s, prof_copy = apply_profile_to_settings(settings, prof)
+            is_mkv_direct = spec.get("bluray_engine") == "makemkv" and settings.makemkv_direct_mkv
+            is_copy = bool(
+                is_mkv_direct
+                or (
+                    spec.get("bluray_engine") != "makemkv"
+                    and (ov.stream_copy or prof_copy or settings.is_ts_stream_copy())
+                )
+            )
+            return eff_s, is_copy, prof
+
+        # Validate bitrate/CFR settings for every job that will re-encode.
+        for _, ov, spec in input_items:
+            eff_s, is_copy, prof = _job_settings_and_copy(ov, spec)
+            if not is_copy:
+                validation_error = validate_bitrate_settings(eff_s)
+                if validation_error:
+                    label = f"「{prof.name}」：" if prof else ""
+                    return f"{label}{validation_error}"
 
         jobs: List[JobItem] = []
         for i, (p, ov, spec) in enumerate(input_items):
             engine = str(spec.get("bluray_engine") or "")
             disp = str(spec.get("display_name") or os.path.basename(p) or p)
-            summary = self._build_job_summary(settings, ov, bluray_engine=engine)
+            eff_s, is_copy, prof = _job_settings_and_copy(ov, spec)
+            summary = self._build_job_summary(
+                eff_s, ov, bluray_engine=engine, force_stream_copy=is_copy and engine != "makemkv"
+            )
+            merge_paths = list(spec.get("merge_paths") or [])
+            merge_overrides = [
+                copy.deepcopy(m_ov) for m_ov in (spec.get("merge_overrides") or [])
+            ]
+            if len(merge_paths) >= 2:
+                summary = f"合併 {len(merge_paths)} 段 · " + summary
             jobs.append(
                 JobItem(
                     index=i + 1,
@@ -297,6 +340,10 @@ class BatchManager:
                     bluray_engine=engine,
                     bluray_title_id=spec.get("bluray_title_id"),
                     bluray_size_bytes=int(spec.get("bluray_size_bytes") or 0),
+                    profile_name=(prof.name if prof else ""),
+                    profile_color=(prof.color if prof else ""),
+                    merge_paths=merge_paths,
+                    merge_overrides=merge_overrides,
                 )
             )
 
@@ -304,6 +351,7 @@ class BatchManager:
             if self._running:
                 return "目前已有轉檔任務正在進行中。"
             self._jobs = jobs
+            self._profiles_by_id = profiles_by_id
             self._current_index = -1
             self._current_pass = 0
             self._current_duration = 0.0
@@ -356,8 +404,16 @@ class BatchManager:
                 job.progress = 0.0
                 self._stage_text = f"正在探測 ({idx + 1}/{len(self._jobs)}): {job.display_name}"
 
+            job_profile = self._profiles_by_id.get(job.override.profile_id) if job.override.profile_id else None
+            job_settings, prof_is_copy = apply_profile_to_settings(settings, job_profile)
+            job_stream_copy = bool(job.override.stream_copy or prof_is_copy)
+
             if job.bluray_engine == "makemkv":
-                self._run_makemkv_job(idx, job, settings, gpu_available)
+                self._run_makemkv_job(idx, job, job_settings, gpu_available)
+                continue
+
+            if len(job.merge_paths) >= 2:
+                self._run_merge_job(idx, job, job_settings, job_stream_copy, gpu_available)
                 continue
 
             # For mounted read-only ISO direct reads, place default output beside
@@ -371,7 +427,7 @@ class BatchManager:
 
             try:
                 output_path, path_notes = resolve_output_path(
-                    job.path, settings, input_base_dir=output_base_dir
+                    job.path, job_settings, input_base_dir=output_base_dir
                 )
                 for note in path_notes:
                     self.append_log(note)
@@ -451,32 +507,115 @@ class BatchManager:
             commands: List[List[str]] = []
             temp_sub_files: List[str] = []
             try:
-                if settings.is_ts_stream_copy():
+                encode_offset = 0.0
+                encode_span = 100.0
+                if job_settings.is_ts_stream_copy():
                     if job.override.subtitle_path or job.override.trim_enabled:
                         self.append_log(
                             "提醒：TS 直接複製模式不套用外掛硬字幕燒錄與精準重編碼裁剪。"
                         )
                     cmd, notes = build_ts_stream_copy_command(
-                        concat_file_path or "", output_path, video_info, settings
+                        concat_file_path or "", output_path, video_info, job_settings
+                    )
+                    commands = [cmd]
+                elif job_stream_copy and not is_ts_merge:
+                    cmd, notes = build_stream_copy_command(
+                        input_path=job.path,
+                        output_path=output_path,
+                        video_info=video_info,
+                        settings=job_settings,
+                        override=job.override,
                     )
                     commands = [cmd]
                 else:
+                    keep_intervals = None
+                    if not is_ts_merge:
+                        freeze_segs = job.override.freeze_segments
+                        if freeze_segs is None and job_settings.remove_freeze:
+                            with self._lock:
+                                job.status = "analyzing"
+                                job.progress = 0.0
+                                self._stage_text = (
+                                    f"分析凍結畫面 ({idx + 1}/{len(self._jobs)}): {job.display_name}"
+                                )
+                            self.append_log(
+                                f"正在掃描凍結畫面 (noise={job_settings.freeze_noise:g}, min={job_settings.freeze_duration:g}s)..."
+                            )
+
+                            def _on_scan_progress(pct: float) -> None:
+                                with self._lock:
+                                    mapped = max(0.0, min(20.0, pct * 0.2))
+                                    self._current_file_percent = mapped
+                                    job.progress = mapped
+
+                            detected, scan_err = detect_frozen_segments(
+                                video_path=job.path,
+                                noise=job_settings.freeze_noise,
+                                min_duration=job_settings.freeze_duration,
+                                total_duration=duration,
+                                on_progress=_on_scan_progress,
+                                cancel_event=self._probe_cancel_event,
+                            )
+                            if self._is_stop_requested():
+                                self._mark_job_stopped(job)
+                                break
+                            if scan_err:
+                                self.append_log(f"警告：凍結畫面掃描失敗（將正常轉檔）：{scan_err}")
+                            else:
+                                freeze_segs = detected
+                                self.append_log(f"凍結畫面掃描完成，共偵測到 {len(detected)} 個區段。")
+                            encode_offset = 20.0
+                            encode_span = 80.0
+
+                        if freeze_segs and any(s.remove for s in freeze_segs):
+                            win_start = float(job.override.trim_start or 0.0) if job.override.trim_enabled else 0.0
+                            win_end = job.override.trim_end if job.override.trim_enabled else None
+                            candidate_keeps = compute_keep_intervals(
+                                total_duration=duration,
+                                freeze_segments=freeze_segs,
+                                trim_start=win_start,
+                                trim_end=win_end,
+                                keep_margin=job_settings.freeze_keep_margin,
+                            )
+                            kept_dur = compute_kept_duration(candidate_keeps)
+                            if not candidate_keeps:
+                                self.append_log(
+                                    "警告：扣除凍結區段後沒有剩餘畫面，已略過凍結畫面清理。"
+                                )
+                            elif kept_dur < effective_duration - 0.04:
+                                keep_intervals = candidate_keeps
+                                effective_duration = kept_dur
+                                with self._lock:
+                                    job.effective_duration = effective_duration
+                                    self._current_duration = effective_duration
+                                self.append_log(
+                                    f"將剪除凍結畫面，預估輸出時長由 {duration:.2f}s 縮短為 {effective_duration:.2f}s。"
+                                )
+                            else:
+                                self.append_log("未有需要剪除的有效凍結區段，將以正常模式轉檔。")
+
                     commands, notes = build_encode_commands(
                         input_path=job.path,
                         output_path=output_path,
                         video_info=video_info,
-                        settings=settings,
+                        settings=job_settings,
                         is_ts_merge=is_ts_merge,
                         concat_file_path=concat_file_path,
                         gpu_available=gpu_available,
                         override=job.override,
                         temp_files_out=temp_sub_files,
+                        keep_intervals=keep_intervals,
                     )
                 for note in notes:
                     self.append_log(note)
 
                 success, message = self._execute_commands(
-                    job, commands, effective_duration, output_path
+                    job,
+                    commands,
+                    effective_duration,
+                    output_path,
+                    progress_offset=encode_offset,
+                    progress_span=encode_span,
                 )
             finally:
                 self._cleanup_concat_workspace()
@@ -505,6 +644,129 @@ class BatchManager:
                 self.append_log(f"--- 檔案 {job.display_name} 轉檔失敗 ---\n{message}")
 
         self._finalize_batch()
+
+    def _run_merge_job(
+        self,
+        idx: int,
+        job: JobItem,
+        settings: ConversionSettings,
+        is_stream_copy: bool,
+        gpu_available: bool,
+    ) -> None:
+        """Probe and merge multiple ordered videos into one output file."""
+        input_paths = [p for p in job.merge_paths if p and os.path.isfile(p)]
+        if len(input_paths) < 2:
+            msg = "合併項目中的有效影片少於 2 個"
+            self.append_log(f"錯誤：{msg}")
+            self._mark_job_failed(job, msg)
+            return
+
+        overrides = (
+            list(job.merge_overrides)
+            if len(job.merge_overrides) == len(job.merge_paths)
+            else [copy.deepcopy(job.override) for _ in input_paths]
+        )
+        # Re-align overrides to existing input_paths
+        aligned_overrides: List[FileOverride] = []
+        for raw_p, ov in zip(job.merge_paths, overrides):
+            if raw_p and os.path.isfile(raw_p):
+                aligned_overrides.append(ov)
+
+        base_first = os.path.splitext(input_paths[0])[0]
+        virtual_name = f"{base_first}_merged{settings.extension}"
+        try:
+            output_path, path_notes = resolve_output_path(
+                virtual_name, settings, input_base_dir=os.path.dirname(input_paths[0])
+            )
+            for note in path_notes:
+                self.append_log(note)
+        except Exception as exc:
+            msg = f"無法建立合併輸出路徑: {exc}"
+            self.append_log(f"錯誤：{msg}")
+            self._mark_job_failed(job, msg)
+            return
+
+        job.output_path = output_path
+        self.append_log(f"--- 開始合併 ({len(input_paths)} 段): {job.display_name} ---")
+
+        infos: List[Dict] = []
+        total_duration = 0.0
+        for p in input_paths:
+            if self._is_stop_requested():
+                self._mark_job_stopped(job)
+                return
+            info, err = get_video_info(p)
+            if err or not info:
+                msg = f"無法讀取合併片段資訊 ({os.path.basename(p)})：{err}"
+                self.append_log(f"錯誤：{msg}")
+                self._mark_job_failed(job, msg)
+                return
+            infos.append(info)
+            total_duration += float(info.get("duration") or 0.0)
+
+        commands: List[List[str]] = []
+        temp_files: List[str] = []
+        try:
+            if is_stream_copy:
+                self._concat_workspace = create_concat_workspace()
+                concat_file = build_concat_list_from_paths(
+                    input_paths, self._concat_workspace
+                )
+                fix_tl = any(
+                    resolve_effective_override_flags(settings, ov)[0]
+                    for ov in aligned_overrides
+                )
+                cmd, notes = build_merge_stream_copy_command(
+                    concat_file, output_path, infos, settings, fix_timeline=fix_tl
+                )
+                commands = [cmd]
+                effective_dur = total_duration
+            else:
+                commands, notes, effective_dur = build_merge_encode_commands(
+                    input_paths=input_paths,
+                    output_path=output_path,
+                    infos=infos,
+                    overrides=aligned_overrides,
+                    settings=settings,
+                    gpu_available=gpu_available,
+                    temp_files_out=temp_files,
+                )
+
+            with self._lock:
+                job.duration = total_duration
+                job.effective_duration = effective_dur
+                self._current_duration = effective_dur
+
+            for note in notes:
+                self.append_log(note)
+
+            success, message = self._execute_commands(
+                job, commands, effective_dur, output_path
+            )
+        finally:
+            self._cleanup_concat_workspace()
+            if len(commands) == 2:
+                self._cleanup_pass_log_files(output_path)
+            for tmp_file in temp_files:
+                try:
+                    if os.path.isfile(tmp_file):
+                        os.remove(tmp_file)
+                except OSError:
+                    pass
+
+        if self._is_stop_requested():
+            self._mark_job_stopped(job)
+            return
+        if success:
+            with self._lock:
+                job.status = "success"
+                job.progress = 100.0
+                job.message = "完成（合併輸出）"
+                self._success_count += 1
+            self.append_log(f"--- 合併任務 {job.display_name} 成功 ---")
+        else:
+            self._mark_job_failed(job, message)
+            self.append_log(f"--- 合併任務 {job.display_name} 失敗 ---\n{message}")
 
     def _resolve_makemkv_output_path(
         self, job: JobItem, settings: ConversionSettings
@@ -954,12 +1216,31 @@ class BatchManager:
         settings: ConversionSettings,
         ov: FileOverride,
         bluray_engine: str = "",
+        force_stream_copy: bool = False,
     ) -> str:
         """Build a compact human-readable settings summary for one queue card."""
+        fix_timeline, force_cfr, cfr_fps, optimize_seek = resolve_effective_override_flags(
+            settings, ov
+        )
         if settings.is_ts_stream_copy() and not bluray_engine:
-            return f"TS 直接複製 · {settings.extension}"
+            suffix = " · 整理時間軸" if fix_timeline else ""
+            return f"TS 直接複製 · {settings.extension}{suffix}"
         if bluray_engine == "makemkv" and settings.makemkv_direct_mkv:
             return "MakeMKV · 直接輸出 MKV（不二次轉檔）"
+        if (ov.stream_copy or force_stream_copy) and bluray_engine != "makemkv":
+            parts = []
+            if bluray_engine == "direct":
+                parts.append("ISO直讀")
+            parts.append("免重編碼")
+            parts.append(settings.extension)
+            if fix_timeline:
+                parts.append("整理時間軸")
+            if ov.subtitle_path and ov.subtitle_mode == "soft":
+                parts.append("外掛軟字幕")
+            if ov.trim_enabled:
+                end_str = f"{ov.trim_end:.1f}s" if ov.trim_end is not None else "結尾"
+                parts.append(f"裁剪 {ov.trim_start:.1f}s→{end_str}")
+            return " · ".join(parts)
 
         parts: List[str] = []
         if bluray_engine == "makemkv":
@@ -984,6 +1265,22 @@ class BatchManager:
 
         parts.append("原解析度" if settings.keep_res else f"{settings.target_side}p")
         parts.append(settings.extension)
+
+        if fix_timeline:
+            parts.append("整理時間軸")
+        if force_cfr:
+            fps_tag = f"CFR {cfr_fps}" if cfr_fps else "CFR"
+            parts.append(fps_tag)
+        if optimize_seek:
+            parts.append(f"短GOP {settings.gop_seconds:g}s")
+        if ov.freeze_segments is not None:
+            rm_count = count_active_freeze_segments(
+                ov, keep_margin=settings.freeze_keep_margin
+            )
+            if rm_count:
+                parts.append(f"剪除凍結 {rm_count} 段")
+        elif settings.remove_freeze:
+            parts.append("自動清理凍結")
 
         if ov.subtitle_path:
             parts.append("硬字幕" if ov.subtitle_mode == "hard" else "外掛軟字幕")

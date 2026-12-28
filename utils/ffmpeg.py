@@ -221,6 +221,9 @@ def get_video_info(video_path: str):
             "height": int(video_stream["height"]),
             "codec": video_stream["codec_name"],
             "pix_fmt": video_stream.get("pix_fmt") or "",
+            "avg_fps": _parse_ratio_float(
+                video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate") or ""
+            ),
             "duration": duration,
             # Audio metadata lets the UI avoid -b:a warnings on silent inputs and
             # choose whether TS stream copy needs an audio-only re-encode.
@@ -241,6 +244,227 @@ def get_video_info(video_path: str):
         return None, f"取得影片資訊時發生錯誤：{e}"
 
 
+def _parse_ratio_float(raw: str) -> float:
+    """Parse an ffprobe rational string like '30000/1001' into a float."""
+    text = (raw or "").strip()
+    if not text or text in ("N/A", "0/0"):
+        return 0.0
+    if "/" in text:
+        parts = text.split("/", 1)
+        try:
+            num = float(parts[0])
+            den = float(parts[1])
+            return num / den if den != 0 else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _safe_float(raw, default: float = 0.0) -> float:
+    if raw in (None, "", "N/A"):
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(raw, default: int = 0) -> int:
+    if raw in (None, "", "N/A"):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def get_detailed_video_info(video_path: str):
+    """Run full ffprobe inspection (format, streams, chapters, raw JSON, warnings).
+
+    Returns:
+        (detail_dict, None) on success, or (None, error_message) on failure.
+    """
+    if not video_path or not os.path.exists(video_path):
+        return None, "找不到指定的檔案。"
+
+    try:
+        cmd = [
+            FFPROBE_PATH,
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "-show_chapters",
+            video_path,
+        ]
+        result = _run_hidden(cmd, timeout=25, check=True)
+        data = json.loads(result.stdout or "{}")
+    except FileNotFoundError:
+        return None, "找不到 ffprobe。請確保 FFmpeg 已安裝並加入系統 PATH。"
+    except subprocess.TimeoutExpired:
+        return None, "ffprobe 讀取逾時，無法取得詳細影片資訊。"
+    except subprocess.CalledProcessError as e:
+        return None, f"ffprobe 執行失敗：{e.stderr}"
+    except Exception as e:
+        return None, f"解析影片詳細資訊時發生錯誤：{e}"
+
+    fmt = data.get("format") or {}
+    streams = data.get("streams") or []
+    raw_chapters = data.get("chapters") or []
+
+    file_size = _safe_int(fmt.get("size"), 0)
+    if file_size <= 0:
+        try:
+            file_size = os.path.getsize(video_path)
+        except OSError:
+            file_size = 0
+
+    duration = _safe_float(fmt.get("duration"), 0.0)
+    start_time = _safe_float(fmt.get("start_time"), 0.0)
+    bit_rate = _safe_int(fmt.get("bit_rate"), 0)
+
+    video_streams = []
+    audio_streams = []
+    subtitle_streams = []
+    warnings = []
+    has_attached_pic = False
+
+    for s in streams:
+        codec_type = s.get("codec_type") or ""
+        tags = s.get("tags") or {}
+        disp = s.get("disposition") or {}
+        s_start = _safe_float(s.get("start_time"), 0.0)
+        s_dur = _safe_float(s.get("duration"), 0.0)
+
+        if codec_type == "video":
+            attached_pic = bool(disp.get("attached_pic", 0))
+            if attached_pic:
+                has_attached_pic = True
+            avg_fps = _parse_ratio_float(s.get("avg_frame_rate") or "")
+            r_fps = _parse_ratio_float(s.get("r_frame_rate") or "")
+            is_vfr = (
+                not attached_pic
+                and avg_fps > 0
+                and r_fps > 0
+                and abs(avg_fps - r_fps) / max(avg_fps, r_fps) > 0.02
+            )
+            if is_vfr:
+                warnings.append(
+                    f"影片軌 #{s.get('index', '?')} 疑似為可變影格率 (VFR)："
+                    f"avg={avg_fps:.3f} fps, r={r_fps:.3f} fps。"
+                    "若剪輯或播放有音畫不同步，可啟用「整理時間軸 + 強制 CFR」。"
+                )
+            if duration <= 0 and s_dur > 0 and not attached_pic:
+                duration = s_dur
+            video_streams.append(
+                {
+                    "index": _safe_int(s.get("index"), -1),
+                    "codec": s.get("codec_name") or "",
+                    "codec_long_name": s.get("codec_long_name") or "",
+                    "profile": s.get("profile") or "",
+                    "level": s.get("level"),
+                    "width": _safe_int(s.get("width"), 0),
+                    "height": _safe_int(s.get("height"), 0),
+                    "sar": s.get("sample_aspect_ratio") or "",
+                    "dar": s.get("display_aspect_ratio") or "",
+                    "pix_fmt": s.get("pix_fmt") or "",
+                    "color_space": s.get("color_space") or "",
+                    "color_range": s.get("color_range") or "",
+                    "color_primaries": s.get("color_primaries") or "",
+                    "color_transfer": s.get("color_transfer") or "",
+                    "bit_rate": _safe_int(s.get("bit_rate"), 0),
+                    "avg_fps": avg_fps,
+                    "r_fps": r_fps,
+                    "avg_frame_rate_raw": s.get("avg_frame_rate") or "",
+                    "r_frame_rate_raw": s.get("r_frame_rate") or "",
+                    "is_vfr": is_vfr,
+                    "start_time": s_start,
+                    "duration": s_dur,
+                    "nb_frames": _safe_int(s.get("nb_frames"), 0),
+                    "attached_pic": attached_pic,
+                    "default": bool(disp.get("default", 0)),
+                    "tags": tags,
+                }
+            )
+        elif codec_type == "audio":
+            audio_streams.append(
+                {
+                    "index": _safe_int(s.get("index"), -1),
+                    "codec": s.get("codec_name") or "",
+                    "codec_long_name": s.get("codec_long_name") or "",
+                    "profile": s.get("profile") or "",
+                    "channels": _safe_int(s.get("channels"), 0),
+                    "channel_layout": s.get("channel_layout") or "",
+                    "sample_rate": _safe_int(s.get("sample_rate"), 0),
+                    "bit_rate": _safe_int(s.get("bit_rate"), 0),
+                    "language": tags.get("language") or "",
+                    "title": tags.get("title") or "",
+                    "start_time": s_start,
+                    "duration": s_dur,
+                    "default": bool(disp.get("default", 0)),
+                    "tags": tags,
+                }
+            )
+        elif codec_type == "subtitle":
+            subtitle_streams.append(
+                {
+                    "index": _safe_int(s.get("index"), -1),
+                    "codec": s.get("codec_name") or "",
+                    "codec_long_name": s.get("codec_long_name") or "",
+                    "language": tags.get("language") or "",
+                    "title": tags.get("title") or "",
+                    "default": bool(disp.get("default", 0)),
+                    "forced": bool(disp.get("forced", 0)),
+                    "tags": tags,
+                }
+            )
+
+    chapters = []
+    for ch in raw_chapters:
+        ch_tags = ch.get("tags") or {}
+        chapters.append(
+            {
+                "id": ch.get("id"),
+                "start": _safe_float(ch.get("start_time"), 0.0),
+                "end": _safe_float(ch.get("end_time"), 0.0),
+                "title": ch_tags.get("title") or "",
+            }
+        )
+
+    if abs(start_time) > 0.1:
+        warnings.append(
+            f"容器起始時間戳記不為零（start_time = {start_time:.3f}s），"
+            "可能導致部分播放器拖曳異常，建議啟用「整理時間軸」。"
+        )
+    if duration <= 0:
+        warnings.append("容器未提供總時長資訊，建議啟用「整理時間軸」重新封裝。")
+    if has_attached_pic:
+        warnings.append("檔案含內嵌封面圖片（attached_pic），轉檔時會自動略過封面軌。")
+
+    detail = {
+        "path": video_path,
+        "file_size": file_size,
+        "format_name": fmt.get("format_name") or "",
+        "format_long_name": fmt.get("format_long_name") or "",
+        "duration": duration,
+        "start_time": start_time,
+        "bit_rate": bit_rate,
+        "tags": fmt.get("tags") or {},
+        "video_streams": video_streams,
+        "audio_streams": audio_streams,
+        "subtitle_streams": subtitle_streams,
+        "chapters": chapters,
+        "warnings": warnings,
+        "raw_json": json.dumps(data, ensure_ascii=False, indent=2),
+    }
+    return detail, None
+
+
 def natural_sort_key(value: str):
     """Sort strings containing numbers in natural order."""
     return [int(text) if text.isdigit() else text.lower() for text in re.split(r"(\d+)", value)]
@@ -255,25 +479,26 @@ def list_ts_files(folder_path: str):
     return ts_files
 
 
+def build_concat_list_from_paths(file_paths, list_dir: str) -> str:
+    """Create an ffmpeg concat list inside ``list_dir`` from arbitrary file paths."""
+    os.makedirs(list_dir, exist_ok=True)
+    concat_file_path = os.path.join(list_dir, "concat_list.txt")
+    with open(concat_file_path, "w", encoding="utf-8") as f:
+        for raw_path in file_paths:
+            entry = os.path.abspath(raw_path).replace("\\", "/")
+            safe_entry = entry.replace("'", "'\\''")
+            f.write(f"file '{safe_entry}'\n")
+    return concat_file_path
+
+
 def build_concat_list_file(folder_path: str, ts_files, list_dir: str):
     """Create the ffmpeg concat list inside ``list_dir`` and return its path.
 
     Entries are absolute forward-slash paths so ffmpeg resolves them regardless of
     where the list lives, and the user's source folder is never written to.
     """
-    os.makedirs(list_dir, exist_ok=True)
-    concat_file_path = os.path.join(list_dir, "concat_list.txt")
-    entries = [
-        os.path.abspath(os.path.join(folder_path, ts_name)).replace("\\", "/")
-        for ts_name in ts_files
-    ]
-
-    with open(concat_file_path, "w", encoding="utf-8") as f:
-        for entry in entries:
-            # FFmpeg concat requires escaping single quotes.
-            safe_entry = entry.replace("'", "'\\''")
-            f.write(f"file '{safe_entry}'\n")
-    return concat_file_path
+    entries = [os.path.join(folder_path, ts_name) for ts_name in ts_files]
+    return build_concat_list_from_paths(entries, list_dir)
 
 
 def create_concat_workspace() -> str:
