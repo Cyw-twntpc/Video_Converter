@@ -135,6 +135,90 @@ LIGHT_THEME_CSS = """
     background: linear-gradient(90deg, #2563eb, #3b82f6);
     transition: width 150ms linear;
   }
+  /* Scratch-style encoding profile cards & draggable video bars (Step 3) */
+  .vc-profile-card {
+    border-radius: 14px;
+    border-style: solid;
+    border-width: 2px;
+    background-color: #f8fafc;
+    overflow: hidden;
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
+  }
+  .vc-profile-card.vc-drag-over {
+    transform: translateY(-2px);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.28);
+  }
+  .vc-video-block {
+    cursor: grab;
+    -webkit-user-drag: element;
+    border-radius: 10px;
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+    transition: transform 0.1s ease, opacity 0.1s ease, box-shadow 0.1s ease;
+  }
+  .vc-video-block:active {
+    cursor: grabbing;
+  }
+  .vc-video-block.vc-dragging {
+    opacity: 0.45;
+    transform: scale(0.98);
+  }
+  .vc-video-block img {
+    pointer-events: none;
+  }
+  .vc-video-block.vc-block-selected {
+    border-color: #2563eb;
+    background-color: #eff6ff;
+    box-shadow: 0 0 0 1px #2563eb;
+  }
+  .vc-video-block.vc-drop-before {
+    box-shadow: 0 -3px 0 0 #2563eb;
+  }
+  .vc-video-block.vc-drop-after {
+    box-shadow: 0 3px 0 0 #2563eb;
+  }
+  .vc-merge-group {
+    border-radius: 11px;
+    border: 2px solid #93c5fd;
+    background-color: #eff6ff;
+    padding: 6px;
+  }
+  .vc-link-divider {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 18px;
+    opacity: 0.7;
+    transition: opacity 0.12s ease;
+  }
+  .vc-link-divider:hover {
+    opacity: 1;
+  }
+  /* Allow wide NiceGUI modal cards to exceed Quasar's default 560px clamp
+     and prevent Quasar's `.flex` / `.column` flex-wrap:wrap from folding tall
+     dialog content into side-by-side columns. */
+  .q-dialog__inner > .q-card.vc-wide-dialog {
+    width: min(92vw, 1080px) !important;
+    max-width: 92vw !important;
+    max-height: 90vh !important;
+    display: flex !important;
+    flex-direction: column !important;
+    flex-wrap: nowrap !important;
+    align-items: stretch !important;
+    overflow: hidden !important;
+  }
+  .vc-dialog-scroll {
+    display: flex !important;
+    flex-direction: column !important;
+    flex-wrap: nowrap !important;
+    align-items: stretch !important;
+    flex: 1 1 auto !important;
+    min-height: 0 !important;
+    overflow-y: auto !important;
+    overflow-x: hidden !important;
+    width: 100% !important;
+  }
 </style>
 """
 

@@ -307,17 +307,62 @@ def open_trim_dialog(
                 step=0.1,
             ).classes("w-full px-1")
 
+        def _nudge_endpoint(which: str, delta: float) -> None:
+            error_label.classes(add="hidden")
+            cur_s = float(state["prev_min"])
+            cur_e = float(state["prev_max"])
+            min_gap = 0.1
+            if which == "start":
+                max_s = max(0.0, cur_e - min_gap) if safe_duration > 0 else cur_e - min_gap
+                cur_s = max(0.0, min(cur_s + delta, max_s))
+            else:
+                upper = safe_duration if safe_duration > 0 else max(cur_e + delta, cur_s + min_gap)
+                cur_e = max(cur_s + min_gap, min(cur_e + delta, upper))
+            state["prev_min"] = cur_s
+            state["prev_max"] = cur_e
+            range_slider.set_value({"min": cur_s, "max": cur_e})
+            start_input.set_value(format_timecode(cur_s))
+            end_input.set_value(format_timecode(cur_e))
+            _refresh_length(cur_s, cur_e)
+            _seek_to(cur_s if which == "start" else cur_e)
+
+        def _build_time_input(label: str, init_val: float, which: str) -> ui.input:
+            inp = (
+                ui.input(label, value=format_timecode(init_val))
+                .props("outlined dense")
+                .classes("flex-1 min-w-[160px] text-xs vc-mono")
+            )
+            with inp.add_slot("append"):
+                # Avoid Quasar `.flex` wrap rules on this tight vertical spinner pair.
+                spinner = ui.element("div").style(
+                    "display:flex;flex-direction:column;flex-wrap:nowrap;"
+                    "align-items:center;justify-content:center;gap:0px;line-height:1;"
+                )
+                with spinner:
+                    up_btn = (
+                        ui.button(
+                            icon="arrow_drop_up",
+                            on_click=lambda w=which: _nudge_endpoint(w, 1.0),
+                        )
+                        .props("flat dense round size=xs color=grey-7")
+                        .style("min-height:14px;height:14px;width:18px;padding:0;")
+                        .tooltip(f"{label} +1 秒")
+                    )
+                    down_btn = (
+                        ui.button(
+                            icon="arrow_drop_down",
+                            on_click=lambda w=which: _nudge_endpoint(w, -1.0),
+                        )
+                        .props("flat dense round size=xs color=grey-7")
+                        .style("min-height:14px;height:14px;width:18px;padding:0;")
+                        .tooltip(f"{label} -1 秒")
+                    )
+                    del up_btn, down_btn
+            return inp
+
         with ui.row().classes("w-full items-center gap-3 flex-wrap"):
-            start_input = (
-                ui.input("開始時間", value=format_timecode(init_start))
-                .props("outlined dense")
-                .classes("flex-1 min-w-[150px] text-xs vc-mono")
-            )
-            end_input = (
-                ui.input("結束時間", value=format_timecode(init_end))
-                .props("outlined dense")
-                .classes("flex-1 min-w-[150px] text-xs vc-mono")
-            )
+            start_input = _build_time_input("開始時間", init_start, "start")
+            end_input = _build_time_input("結束時間", init_end, "end")
 
         def _refresh_length(s_val: float, e_val: float) -> None:
             seg = max(0.0, e_val - s_val)

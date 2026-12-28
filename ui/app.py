@@ -1,21 +1,32 @@
-"""NiceGUI 4-step guided wizard frontend for Video Converter."""
+"""NiceGUI 4-step wizard: sources/thresholds -> auto diagnostics -> drag-and-drop encoding cards -> confirm/progress."""
 
 import html
 import os
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, Optional, Set
 
 from nicegui import run, ui
 
 from core.batch_manager import BatchManager
+from core.diagnostics import (
+    DiagnosticReport,
+    apply_freeze_result_to_report,
+    apply_report_to_override,
+    diagnose_file_quick,
+    needs_reencode_reasons,
+    recommend_default_profile_id,
+)
 from core.ffmpeg_builder import (
+    apply_profile_to_settings,
     compute_effective_duration,
     container_compatibility_warning,
     validate_bitrate_settings,
 )
+from core.freeze import count_active_freeze_segments, detect_frozen_segments
 from core.iso_mount import inspect_bdmv_root
 from core.makemkv import (
     format_makemkv_source,
@@ -23,22 +34,24 @@ from core.makemkv import (
     scan_makemkv_titles,
 )
 from core.models import (
-    CPU_PRESET_MAP,
-    GPU_PRESET_MAP,
     OUTPUT_EXTENSIONS,
-    QUALITY_LEVELS,
     ConversionSettings,
+    EncodingProfile,
     FileOverride,
     JobItem,
+    default_encoding_profiles,
 )
 from core.preview import PreviewRegistry, format_timecode
-from core.settings import load_settings, save_settings
+from core.settings import load_profiles, load_settings, save_settings
+from ui.freeze_dialog import open_freeze_dialog
+from ui.info_dialog import open_info_dialog
 from ui.native_dialogs import (
     pick_folder,
     pick_iso_file,
     pick_save_log_path,
     pick_video_files,
 )
+from ui.profile_board import format_profile_summary, render_profile_board
 from ui.subtitle_dialog import open_subtitle_dialog
 from ui.theme import apply_light_theme
 from ui.trim_dialog import open_trim_dialog
@@ -47,6 +60,7 @@ from utils.ffmpeg import get_ts_folder_info, get_video_info
 STATUS_BADGE_MAP: Dict[str, tuple] = {
     "pending": ("等待中", "bg-slate-100 text-slate-600"),
     "probing": ("探測中", "bg-amber-50 text-amber-700 border border-amber-200"),
+    "analyzing": ("分析凍結中", "bg-violet-50 text-violet-700 border border-violet-200"),
     "ripping": ("解封裝中", "bg-cyan-50 text-cyan-700 border border-cyan-200"),
     "pass1": ("Pass 1/2", "bg-blue-50 text-blue-700 border border-blue-200"),
     "pass2": ("Pass 2/2", "bg-indigo-50 text-indigo-700 border border-indigo-200"),
@@ -57,11 +71,13 @@ STATUS_BADGE_MAP: Dict[str, tuple] = {
 }
 
 STEP_LABELS = [
-    (1, "選擇來源"),
-    (2, "檔案清單"),
-    (3, "輸出與編碼"),
+    (1, "來源與基礎設定"),
+    (2, "診斷與影片細節"),
+    (3, "編碼分組（拖曳）"),
     (4, "確認與進度"),
 ]
+
+CUSTOM_PROFILE_COLORS = ["#0891b2", "#db2777", "#65a30d", "#ea580c", "#4f46e5"]
 
 LOGO_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="38" height="38">'
@@ -76,6 +92,27 @@ LOGO_SVG = (
 )
 
 
+def _format_bytes_short(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return ""
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024.0
+    return f"{value:.1f} TB"
+
+
+def _finding_badge_cls(severity: str) -> str:
+    if severity == "fix":
+        return "bg-amber-50 text-amber-800 border border-amber-200"
+    if severity == "ok":
+        return "bg-emerald-50 text-emerald-700 border border-emerald-200"
+    if severity == "warn":
+        return "bg-rose-50 text-rose-700 border border-rose-200"
+    return "bg-blue-50 text-blue-700 border border-blue-200"
+
+
 @dataclass
 class DraftEntry:
     """Represents one probed file/folder/Blu-ray title entry during wizard steps 1–3."""
@@ -86,43 +123,73 @@ class DraftEntry:
     width: int = 0
     height: int = 0
     codec: str = ""
+    pix_fmt: str = ""
+    avg_fps: float = 0.0
+    file_size: int = 0
+    audio_summary: str = ""
     error: str = ""
     subtitle_streams: List[Dict] = field(default_factory=list)
     override: FileOverride = field(default_factory=FileOverride)
     selected: bool = True
     bluray_engine: str = ""  # "" | "makemkv" | "direct"
     bluray_source: str = ""
-    bluray_title_id: int | None = None
+    bluray_title_id: Optional[int] = None
     bluray_size_bytes: int = 0
     bluray_chapters: int = 0
+    # Diagnostics state for Step 2 & Step 3 auto-assignment
+    diag_phase: str = "idle"  # idle | quick | freeze | done
+    diag_report: Optional[DiagnosticReport] = None
+    diag_error: str = ""
+    freeze_scan_pct: float = 0.0
+    auto_profile_reason: str = ""
 
 
 class VideoConverterApp:
-    """Encapsulates the 4-step wizard UI and binds it to BatchManager."""
+    """Encapsulates the redesigned 4-step wizard UI bound to BatchManager."""
 
     def __init__(self, manager: BatchManager, preview_registry: PreviewRegistry) -> None:
         self.manager = manager
         self.preview_registry = preview_registry
         self.settings: ConversionSettings = load_settings()
-        self.saved_gpu_preference: bool = self.settings.use_gpu
-        self.saved_gpu_encoder: str = self.settings.gpu_encoder
+        self.profiles: List[EncodingProfile] = load_profiles()
+        self._expanded_profiles: Set[str] = set()
+        # Advance custom id counter beyond any persisted custom_<n> cards.
+        max_custom = 0
+        for _p in self.profiles:
+            if _p.id.startswith("custom_"):
+                try:
+                    max_custom = max(max_custom, int(_p.id.split("_", 1)[1]))
+                except ValueError:
+                    pass
+        self._custom_profile_counter = max_custom + 1
         self._gpu_applied_once = False
-        self._suppress_settings_sync = False
+        self._gpu_available_ui = False
+        self._usable_gpu_encoders_ui: List[str] = []
         self._last_log_version = -1
         self._last_finished_notified = False
         self._cached_logs: List[str] = []
         self._queue_row_refs: Dict[int, dict] = {}
         self._queue_row_keys: List[int] = []
-        self._last_title: str = ""
-        self._last_converting_flag: bool = False
+        self._last_title = ""
+        self._last_converting_flag = False
 
-        # Wizard state
-        self.current_step: int = 1
-        self.max_unlocked_step: int = 1
+        # Wizard & background diagnostics state
+        self.current_step = 1
+        self.max_unlocked_step = 1
         self.draft_entries: List[DraftEntry] = []
         self._probing_draft = False
+        self._diag_lock = threading.Lock()
+        self._diag_quick_queue: List[DraftEntry] = []
+        self._diag_freeze_queue: List[DraftEntry] = []
+        self._diag_running = False
+        self._diag_dirty = False
+        self._diag_profile_dirty = False
+        self._diag_cancel_event = threading.Event()
+        self._diag_status_text = ""
+        self._step3_selected_indices: Set[int] = set()
+        self._merge_group_counter = 1
 
-        # Header & log drawer refs
+        # Header & log dialog refs
         self.gpu_badge = None
         self.gpu_badge_dot = None
         self.gpu_badge_text = None
@@ -137,7 +204,7 @@ class VideoConverterApp:
         self.step_buttons: Dict[int, ui.button] = {}
         self.step_panels: Dict[int, ui.element] = {}
 
-        # Step 1 widgets
+        # Step 1 widgets (sources + output + diagnosis thresholds)
         self.mode_toggle = None
         self.ts_copy_row = None
         self.ts_copy_cb = None
@@ -154,45 +221,32 @@ class VideoConverterApp:
         self.browse_btn = None
         self.clear_input_btn = None
         self.input_paths_area = None
-        self.step1_next_btn = None
-
-        # Step 2 widgets
-        self.file_list_container = None
-        self.step2_summary_label = None
-        self.step2_next_btn = None
-
-        # Step 3 widgets
         self.output_folder_input = None
         self.extension_select = None
+        self.no_overwrite_cb = None
+        self.keep_subtitles_cb = None
+        self.avi_warning_banner = None
+        self.gop_warn_input = None
+        self.gop_seconds_input = None
+        self.freeze_noise_input = None
+        self.freeze_duration_input = None
+        self.freeze_keep_margin_input = None
+        self.step1_next_btn = None
+
+        # Step 2 widgets (details & auto diagnosis; NO thumbnails)
+        self.step2_summary_label = None
+        self.step2_status_label = None
+        self.step2_stop_diag_btn = None
+        self.step2_rediag_btn = None
+        self.file_list_container = None
+        self.step2_next_btn = None
+
+        # Step 3 widgets (Scratch-style drag-and-drop encoding cards)
         self.makemkv_direct_row = None
         self.makemkv_direct_cb = None
-        self.no_overwrite_cb = None
-        self.avi_warning_banner = None
-        self.encode_card = None
-        self.use_gpu_cb = None
-        self.gpu_encoder_wrap = None
-        self.gpu_encoder_select = None
-        self.preset_select = None
-        self.preset_hint = None
-        self.target_side_input = None
-        self.keep_res_cb = None
-        self.keep_subtitles_cb = None
-        self.rate_card = None
-        self.pass_mode_toggle = None
-        self.singlepass_panel = None
-        self.rate_mode_toggle = None
-        self.crf_fields = None
-        self.crf_input = None
-        self.crf_maxrate_input = None
-        self.crf_bufsize_input = None
-        self.vbr_fields = None
-        self.vbr_target_input = None
-        self.vbr_min_input = None
-        self.vbr_max_input = None
-        self.vbr_buf_input = None
-        self.twopass_panel = None
-        self.bitrate_2pass_input = None
-        self.twopass_gpu_note = None
+        self.step3_selection_bar = None
+        self.step3_selection_label = None
+        self.profile_board_container = None
 
         # Step 4 widgets
         self.confirm_card = None
@@ -219,7 +273,10 @@ class VideoConverterApp:
         apply_light_theme()
         self._build_log_dialog()
 
-        with ui.column().classes("w-full max-w-5xl mx-auto px-4 sm:px-6 py-5 gap-4"):
+        # Receive HTML5 drag-and-drop events from Step 3 profile cards
+        ui.on("vc_profile_drop", self._on_profile_drop_event)
+
+        with ui.column().classes("w-full max-w-[1440px] mx-auto px-4 sm:px-6 py-5 gap-4"):
             self._build_header()
             self._build_stepper()
 
@@ -240,9 +297,8 @@ class VideoConverterApp:
                 with self.step_panels[4]:
                     self._build_step4()
 
-        self._sync_ui_state()
+        self._sync_step1_state()
         self._show_step(1)
-        # Warn before closing the tab while a conversion is actively running.
         ui.run_javascript(
             """
             if (!window.__vc_beforeunload_bound) {
@@ -273,7 +329,7 @@ class VideoConverterApp:
                     ui.label("GPU 影片縮放轉檔工具").classes(
                         "text-base font-semibold text-slate-900 leading-tight"
                     )
-                    ui.label("四步精靈流程 · 外掛字幕與精準時間軸裁剪").classes(
+                    ui.label("智慧診斷 · 積木拖曳編碼分組 · 字幕與凍結清理").classes(
                         "text-xs text-slate-500"
                     )
 
@@ -330,7 +386,7 @@ class VideoConverterApp:
             with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                 self.log_filter_input = (
                     ui.input(
-                        placeholder="搜尋關鍵字（例如 NVENC、錯誤、字幕、裁剪）...",
+                        placeholder="搜尋關鍵字（例如 NVENC、錯誤、字幕、凍結）...",
                         on_change=self._render_logs,
                     )
                     .props("outlined dense clearable")
@@ -389,19 +445,23 @@ class VideoConverterApp:
         if step == 2:
             self._render_file_list()
         elif step == 3:
-            self._sync_ui_state()
+            self._ensure_default_profile_assignments()
+            self._render_step3()
         elif step == 4:
+            self._ensure_default_profile_assignments()
             self._render_confirm_summary()
             self._sync_step4_visibility()
 
     # ------------------------------------------------------------------
-    # Step 1: Source & Mode
+    # Step 1: Sources + Output Folder + Diagnosis Thresholds
     # ------------------------------------------------------------------
     def _build_step1(self) -> None:
         with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
             with ui.column().classes("gap-0"):
-                ui.label("步驟 1：選擇來源與模式").classes("text-base font-semibold text-slate-900")
-                ui.label("選擇一般批次影片，或合併整個 TS 資料夾。").classes(
+                ui.label("步驟 1：選擇來源、輸出位置與診斷門檻").classes(
+                    "text-base font-semibold text-slate-900"
+                )
+                ui.label("先決定來源、輸出資料夾與分析靈敏度，進入下一步即會自動診斷。").classes(
                     "text-xs text-slate-500"
                 )
             self.mode_toggle = ui.toggle(
@@ -513,13 +573,146 @@ class VideoConverterApp:
                 ui.textarea(
                     placeholder="D:\\Videos\\clip_01.mp4\nD:\\Videos\\clip_02.mkv"
                 )
-                .props("outlined dense rows=6")
+                .props("outlined dense rows=5")
                 .classes("w-full text-xs vc-mono")
             )
 
+        # Output location & default container format (moved to Step 1)
+        with ui.element("div").classes(
+            "w-full rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3"
+        ):
+            ui.label("輸出位置與預設格式").classes("text-sm font-semibold text-slate-900")
+            with ui.element("div").classes("grid grid-cols-1 md:grid-cols-12 gap-3.5 w-full"):
+                with ui.column().classes("md:col-span-6 gap-1"):
+                    ui.label("輸出資料夾（留空則於原目錄建立子資料夾）").classes(
+                        "text-xs font-medium text-slate-700"
+                    )
+                    with ui.row().classes("w-full gap-2 no-wrap"):
+                        self.output_folder_input = (
+                            ui.input(
+                                value=self.settings.output_folder,
+                                placeholder="留空 → 例如 D:\\Videos\\original\\",
+                                on_change=self._on_setting_changed,
+                            )
+                            .props("outlined dense")
+                            .classes("flex-1 text-xs vc-mono bg-white")
+                        )
+                        ui.button(
+                            "選擇...", on_click=self._on_browse_output
+                        ).props("outline dense no-caps").classes(
+                            "text-xs px-3 whitespace-nowrap text-slate-700 bg-white"
+                        )
+
+                with ui.column().classes("md:col-span-2 gap-1"):
+                    ui.label("預設格式").classes("text-xs font-medium text-slate-700")
+                    self.extension_select = (
+                        ui.select(
+                            options=list(OUTPUT_EXTENSIONS),
+                            value=self.settings.extension,
+                            on_change=self._on_setting_changed,
+                        )
+                        .props("outlined dense")
+                        .classes("w-full text-xs bg-white")
+                    )
+
+                with ui.column().classes("md:col-span-4 gap-1 justify-end pb-0.5"):
+                    self.no_overwrite_cb = ui.checkbox(
+                        "檔案已存在時自動改名",
+                        value=self.settings.no_overwrite,
+                        on_change=self._on_setting_changed,
+                    ).props("dense").classes("text-xs text-slate-700")
+                    self.keep_subtitles_cb = ui.checkbox(
+                        "保留內建字幕軌",
+                        value=self.settings.keep_subtitles,
+                        on_change=self._on_setting_changed,
+                    ).props("dense").classes("text-xs text-slate-700")
+
+            with ui.element("div").classes(
+                "w-full rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-2 text-xs text-amber-800"
+            ) as self.avi_warning_banner:
+                ui.label("⚠ AVI 對 AAC 音訊與 HEVC/AV1 影片相容性不佳，建議改用 .mp4 或 .mkv。")
+
+        # Diagnosis thresholds (moved to Step 1)
+        with ui.expansion(
+            "診斷門檻設定（步驟 2 自動結構診斷與凍結掃描會依此執行）",
+            icon="tune",
+            value=True,
+        ).classes("w-full rounded-xl border border-slate-200 bg-slate-50/60 text-sm font-semibold"):
+            with ui.element("div").classes("grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 w-full pt-2"):
+                with ui.column().classes("gap-1"):
+                    ui.label("GOP 過長判定 (秒)").classes("text-xs font-medium text-slate-600")
+                    self.gop_warn_input = (
+                        ui.number(
+                            value=self.settings.gop_warn_seconds,
+                            min=1.0,
+                            max=30.0,
+                            step=0.5,
+                            format="%.1f",
+                            on_change=self._on_setting_changed,
+                        )
+                        .props("outlined dense")
+                        .classes("w-full text-xs vc-mono bg-white")
+                    )
+                with ui.column().classes("gap-1"):
+                    ui.label("短 GOP 目標 (秒)").classes("text-xs font-medium text-slate-600")
+                    self.gop_seconds_input = (
+                        ui.number(
+                            value=self.settings.gop_seconds,
+                            min=0.5,
+                            max=10.0,
+                            step=0.5,
+                            format="%.1f",
+                            on_change=self._on_setting_changed,
+                        )
+                        .props("outlined dense")
+                        .classes("w-full text-xs vc-mono bg-white")
+                    )
+                with ui.column().classes("gap-1"):
+                    ui.label("凍結噪點 (noise)").classes("text-xs font-medium text-slate-600")
+                    self.freeze_noise_input = (
+                        ui.number(
+                            value=self.settings.freeze_noise,
+                            min=0.0001,
+                            max=0.5,
+                            step=0.001,
+                            format="%.4f",
+                            on_change=self._on_setting_changed,
+                        )
+                        .props("outlined dense")
+                        .classes("w-full text-xs vc-mono bg-white")
+                    )
+                with ui.column().classes("gap-1"):
+                    ui.label("最短凍結秒數").classes("text-xs font-medium text-slate-600")
+                    self.freeze_duration_input = (
+                        ui.number(
+                            value=self.settings.freeze_duration,
+                            min=0.2,
+                            max=120.0,
+                            step=0.5,
+                            format="%.1f",
+                            on_change=self._on_setting_changed,
+                        )
+                        .props("outlined dense")
+                        .classes("w-full text-xs vc-mono bg-white")
+                    )
+                with ui.column().classes("gap-1"):
+                    ui.label("凍結保留緩衝 (秒)").classes("text-xs font-medium text-slate-600")
+                    self.freeze_keep_margin_input = (
+                        ui.number(
+                            value=self.settings.freeze_keep_margin,
+                            min=0.0,
+                            max=30.0,
+                            step=0.1,
+                            format="%.1f",
+                            on_change=self._on_setting_changed,
+                        )
+                        .props("outlined dense")
+                        .classes("w-full text-xs vc-mono bg-white")
+                    )
+
         with ui.row().classes("w-full justify-end pt-2 border-t border-slate-100"):
             self.step1_next_btn = ui.button(
-                "下一步：設定檔案清單", on_click=self._go_step2
+                "下一步：自動診斷與影片細節", on_click=self._go_step2
             ).props("no-caps unelevated color=primary icon-right=arrow_forward").classes("px-5 py-2 text-sm font-medium")
 
     async def _go_step2(self) -> None:
@@ -569,11 +762,7 @@ class VideoConverterApp:
             for p in unique_paths:
                 key = os.path.normcase(os.path.abspath(p))
                 cached = existing_map.get(key)
-                if (
-                    cached is not None
-                    and cached.duration > 0
-                    and os.path.isdir(p) == is_ts
-                ):
+                if cached is not None and cached.duration > 0 and os.path.isdir(p) == is_ts:
                     new_entries.append(cached)
                     continue
 
@@ -583,6 +772,11 @@ class VideoConverterApp:
                     info, err = await run.io_bound(get_video_info, p)
 
                 entry = DraftEntry(path=p, display_name=os.path.basename(p) or p)
+                if not is_ts and os.path.isfile(p):
+                    try:
+                        entry.file_size = os.path.getsize(p)
+                    except OSError:
+                        pass
                 if err or not info:
                     entry.error = err or "無法取得影片資訊"
                 else:
@@ -590,16 +784,21 @@ class VideoConverterApp:
                     entry.width = int(info.get("width") or 0)
                     entry.height = int(info.get("height") or 0)
                     entry.codec = str(info.get("codec") or "")
+                    entry.pix_fmt = str(info.get("pix_fmt") or "")
+                    entry.avg_fps = float(info.get("avg_fps") or 0.0)
                     entry.subtitle_streams = list(info.get("subtitle_streams") or [])
+                    if info.get("has_audio"):
+                        entry.audio_summary = str(info.get("audio_codec") or "音訊").upper()
                 new_entries.append(entry)
 
             self.draft_entries = new_entries
             self.max_unlocked_step = max(self.max_unlocked_step, 2)
             self._show_step(2)
+            self._start_auto_diagnosis(only_idle=True)
         finally:
             self._probing_draft = False
             self.step1_next_btn.enable()
-            self.step1_next_btn.set_text("下一步：設定檔案清單")
+            self.step1_next_btn.set_text("下一步：自動診斷與影片細節")
 
     async def _probe_bluray_sources(self, raw_paths: List[str]) -> None:
         """Mount/scan Blu-ray ISO, BDMV folder, or optical disc sources into DraftEntry items."""
@@ -610,6 +809,11 @@ class VideoConverterApp:
         self._probing_draft = True
         self.step1_next_btn.disable()
         self.step1_next_btn.set_text("正在掃描藍光 / ISO...")
+        existing_bd_map = {
+            (e.bluray_source, e.bluray_title_id, e.path): e
+            for e in self.draft_entries
+            if e.bluray_engine
+        }
         try:
             new_entries: List[DraftEntry] = []
             for raw in raw_paths:
@@ -639,8 +843,6 @@ class VideoConverterApp:
                             inspect_bdmv_root, mount_root, True, min_len, 12
                         )
                         if not titles and min_len > 0:
-                            # A short main feature/test disc can be hidden by the
-                            # minimum-length filter; fall back to showing all titles.
                             titles, has_aacs = await run.io_bound(
                                 inspect_bdmv_root, mount_root, True, 0, 12
                             )
@@ -650,6 +852,11 @@ class VideoConverterApp:
                                 )
                         if titles:
                             for t_idx, title in enumerate(titles):
+                                cached_bd = existing_bd_map.get((raw, None, title.source_ref))
+                                if cached_bd is not None:
+                                    new_entries.append(cached_bd)
+                                    used_direct = True
+                                    continue
                                 info, err = await run.io_bound(get_video_info, title.source_ref)
                                 if not err and info:
                                     new_entries.append(
@@ -660,6 +867,8 @@ class VideoConverterApp:
                                             width=int(info.get("width") or 0),
                                             height=int(info.get("height") or 0),
                                             codec=str(info.get("codec") or ""),
+                                            pix_fmt=str(info.get("pix_fmt") or ""),
+                                            avg_fps=float(info.get("avg_fps") or 0.0),
                                             subtitle_streams=list(info.get("subtitle_streams") or []),
                                             selected=(t_idx == 0),
                                             bluray_engine="direct",
@@ -675,11 +884,7 @@ class VideoConverterApp:
                                 else "找不到可讀取的 BDMV/STREAM/*.m2ts 串流。"
                             )
                             new_entries.append(
-                                DraftEntry(
-                                    path=raw,
-                                    display_name=os.path.basename(raw) or raw,
-                                    error=msg,
-                                )
+                                DraftEntry(path=raw, display_name=os.path.basename(raw) or raw, error=msg)
                             )
                             continue
                         if not used_direct and engine_pref == "auto":
@@ -703,7 +908,7 @@ class VideoConverterApp:
                             DraftEntry(
                                 path=raw,
                                 display_name=os.path.basename(raw) or raw,
-                                error="此藍光來源需要 MakeMKV，但找不到內建 MakeMKV 元件，請確認封裝檔案完整後按「重新偵測 MakeMKV」。",
+                                error="此藍光來源需要 MakeMKV，但找不到內建 MakeMKV 元件。",
                             )
                         )
                         continue
@@ -721,10 +926,6 @@ class VideoConverterApp:
                             )
                         )
                         continue
-                    if min_len > 0 and all(t.duration < min_len for t in titles):
-                        self.manager.append_log(
-                            f"找不到片長至少 {min_len} 秒的標題，已改為顯示全部標題。"
-                        )
                     for t_idx, title in enumerate(titles):
                         new_entries.append(
                             DraftEntry(
@@ -743,26 +944,42 @@ class VideoConverterApp:
             self.draft_entries = new_entries
             self.max_unlocked_step = max(self.max_unlocked_step, 2)
             self._show_step(2)
+            self._start_auto_diagnosis(only_idle=True)
         finally:
             self._probing_draft = False
             self.step1_next_btn.enable()
-            self.step1_next_btn.set_text("下一步：設定檔案清單")
+            self.step1_next_btn.set_text("下一步：自動診斷與影片細節")
 
     # ------------------------------------------------------------------
-    # Step 2: File List (Per-file Subtitle & Trim)
+    # Step 2: Auto Diagnosis & Video Details (NO thumbnails, NO encoding)
     # ------------------------------------------------------------------
     def _build_step2(self) -> None:
-        with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+        with ui.row().classes("w-full items-start justify-between gap-2 flex-wrap"):
             with ui.column().classes("gap-0"):
-                ui.label("步驟 2：檔案清單（個別設定）").classes(
+                ui.label("步驟 2：診斷結果與影片細節").classes(
                     "text-base font-semibold text-slate-900"
                 )
-                ui.label("可針對每個檔案單獨掛載字幕檔（軟/硬字幕）或裁剪頭尾時間軸。").classes(
-                    "text-xs text-slate-500"
+                ui.label(
+                    "自動執行結構診斷與凍結畫面背景掃描並勾選建議修復；編碼分組請至下一步拖曳分配。"
+                ).classes("text-xs text-slate-500")
+            with ui.row().classes("items-center gap-2 flex-wrap"):
+                self.step2_status_label = ui.label("").classes("text-xs text-slate-500")
+                self.step2_stop_diag_btn = ui.button(
+                    "停止掃描",
+                    icon="stop",
+                    on_click=self._stop_auto_diagnosis,
+                ).props("outline dense no-caps color=negative size=sm").classes("text-xs px-2.5")
+                self.step2_stop_diag_btn.set_visibility(False)
+                self.step2_rediag_btn = ui.button(
+                    "重新診斷",
+                    icon="refresh",
+                    on_click=lambda: self._start_auto_diagnosis(only_idle=False),
+                ).props("outline dense no-caps size=sm").classes(
+                    "text-xs px-2.5 text-slate-700 border-slate-300"
                 )
-            self.step2_summary_label = ui.label("").classes(
-                "text-xs px-2.5 py-1 rounded-full bg-blue-50 text-blue-700 vc-mono font-medium"
-            )
+                self.step2_summary_label = ui.label("").classes(
+                    "text-xs px-2.5 py-1 rounded-full bg-blue-50 text-blue-700 vc-mono font-medium"
+                )
 
         self.file_list_container = ui.column().classes("w-full gap-3")
 
@@ -773,20 +990,229 @@ class VideoConverterApp:
                 "上一步", icon="arrow_back", on_click=lambda: self._show_step(1)
             ).props("outline no-caps").classes("text-xs px-4 text-slate-700")
             self.step2_next_btn = ui.button(
-                "下一步：輸出與編碼設定",
+                "下一步：編碼分組（拖曳）",
                 on_click=self._go_step3,
             ).props("no-caps unelevated color=primary icon-right=arrow_forward").classes("px-5 py-2 text-sm font-medium")
 
+    def _start_auto_diagnosis(self, only_idle: bool = True) -> None:
+        """Launch or extend background quick diagnosis followed by automatic freeze scan."""
+        is_ts_mode = self.mode_toggle.value == "ts"
+        targets = [
+            e
+            for e in self.draft_entries
+            if not e.error
+            and e.bluray_engine != "makemkv"
+            and not is_ts_mode
+            and os.path.isfile(e.path)
+            and (e.diag_phase == "idle" if only_idle else True)
+        ]
+
+        if only_idle:
+            with self._diag_lock:
+                if self._diag_running:
+                    # Keep the active worker running uninterrupted; simply enqueue newly added files.
+                    queued_ids = {id(x) for x in self._diag_quick_queue} | {
+                        id(x) for x in self._diag_freeze_queue
+                    }
+                    added = [e for e in targets if id(e) not in queued_ids]
+                    for entry in added:
+                        entry.diag_phase = "quick"
+                        entry.diag_error = ""
+                        entry.freeze_scan_pct = 0.0
+                        self._diag_quick_queue.append(entry)
+                    if added:
+                        self._diag_dirty = True
+                    return
+                if not targets:
+                    return
+        elif not targets:
+            return
+
+        # Explicit restart (only_idle=False) or starting a fresh worker.
+        self._diag_cancel_event.set()
+        cancel_ev = threading.Event()
+        with self._diag_lock:
+            self._diag_cancel_event = cancel_ev
+            self._diag_quick_queue = list(targets)
+            self._diag_freeze_queue = []
+            self._diag_running = True
+            self._diag_status_text = "正在自動診斷影片結構…"
+
+        target_ext = str(self.extension_select.value or ".mp4")
+        gop_warn = float(self.gop_warn_input.value or 4.0)
+        f_noise = float(self.freeze_noise_input.value or 0.001)
+        f_dur = float(self.freeze_duration_input.value or 2.0)
+
+        for entry in targets:
+            entry.diag_phase = "quick"
+            entry.diag_error = ""
+            entry.freeze_scan_pct = 0.0
+        self._diag_dirty = True
+
+        def _worker() -> None:
+            try:
+                while not cancel_ev.is_set():
+                    with self._diag_lock:
+                        if self._diag_quick_queue:
+                            entry = self._diag_quick_queue.pop(0)
+                            mode = "quick"
+                            rem = len(self._diag_quick_queue)
+                        elif self._diag_freeze_queue:
+                            entry = self._diag_freeze_queue.pop(0)
+                            mode = "freeze"
+                            rem = len(self._diag_freeze_queue)
+                        else:
+                            break
+
+                    if mode == "quick":
+                        self._diag_status_text = (
+                            f"快速診斷：{entry.display_name}"
+                            + (f"（剩餘 {rem} 檔）" if rem else "")
+                        )
+                        entry.diag_phase = "quick"
+                        self._diag_dirty = True
+
+                        report, err = diagnose_file_quick(
+                            entry.path,
+                            target_extension=target_ext,
+                            gop_warn_seconds=gop_warn,
+                        )
+                        if cancel_ev.is_set():
+                            return
+                        if err or not report:
+                            entry.diag_error = err or "診斷失敗"
+                            entry.diag_phase = "done"
+                        else:
+                            entry.diag_report = report
+                            if report.detail:
+                                entry.file_size = int(
+                                    report.detail.get("file_size") or entry.file_size
+                                )
+                                v_streams = [
+                                    s
+                                    for s in (report.detail.get("video_streams") or [])
+                                    if not s.get("attached_pic")
+                                ]
+                                if v_streams:
+                                    entry.avg_fps = float(
+                                        v_streams[0].get("avg_fps") or entry.avg_fps
+                                    )
+                                    entry.pix_fmt = str(
+                                        v_streams[0].get("pix_fmt") or entry.pix_fmt
+                                    )
+                                a_streams = report.detail.get("audio_streams") or []
+                                if a_streams:
+                                    entry.audio_summary = ", ".join(
+                                        f"{(a.get('codec') or '').upper()} {a.get('channels') or ''}ch".strip()
+                                        for a in a_streams[:2]
+                                    )
+                            apply_report_to_override(report, entry.override)
+                            pid, reason = recommend_default_profile_id(
+                                entry.override,
+                                detail=report.detail,
+                                target_extension=target_ext,
+                            )
+                            entry.override.profile_id = pid
+                            entry.auto_profile_reason = reason
+                            entry.diag_phase = "freeze"
+                            with self._diag_lock:
+                                self._diag_freeze_queue.append(entry)
+                        self._diag_dirty = True
+                        self._diag_profile_dirty = True
+                        continue
+
+                    # mode == "freeze"
+                    if entry.diag_error or not entry.diag_report:
+                        entry.diag_phase = "done"
+                        self._diag_dirty = True
+                        continue
+                    self._diag_status_text = (
+                        f"背景凍結掃描：{entry.display_name}"
+                        + (f"（剩餘 {rem} 檔）" if rem else "")
+                    )
+                    entry.diag_phase = "freeze"
+                    entry.freeze_scan_pct = 0.0
+                    self._diag_dirty = True
+
+                    def _on_prog(pct: float, ent: DraftEntry = entry) -> None:
+                        ent.freeze_scan_pct = pct
+                        self._diag_dirty = True
+
+                    segs, scan_err = detect_frozen_segments(
+                        video_path=entry.path,
+                        noise=f_noise,
+                        min_duration=f_dur,
+                        total_duration=entry.duration,
+                        on_progress=_on_prog,
+                        cancel_event=cancel_ev,
+                    )
+                    if cancel_ev.is_set():
+                        return
+                    if not scan_err:
+                        apply_freeze_result_to_report(entry.diag_report, segs)
+                        # Always persist the scan result (including []) so the freeze
+                        # preview dialog knows scanning has already completed.
+                        entry.override.freeze_segments = segs
+                        pid, reason = recommend_default_profile_id(
+                            entry.override,
+                            detail=entry.diag_report.detail,
+                            target_extension=target_ext,
+                        )
+                        if entry.override.profile_id in ("", "copy") and pid != "copy":
+                            entry.override.profile_id = pid
+                            entry.auto_profile_reason = reason
+                            self._diag_profile_dirty = True
+                    entry.freeze_scan_pct = 100.0
+                    entry.diag_phase = "done"
+                    self._diag_dirty = True
+                    self._diag_profile_dirty = True
+
+                self._diag_status_text = "✓ 自動診斷與凍結掃描已完成"
+            finally:
+                with self._diag_lock:
+                    if cancel_ev is self._diag_cancel_event:
+                        for entry in self.draft_entries:
+                            if entry.diag_phase in ("quick", "freeze"):
+                                entry.diag_phase = "done"
+                        self._diag_quick_queue.clear()
+                        self._diag_freeze_queue.clear()
+                        self._diag_running = False
+                        if cancel_ev.is_set():
+                            self._diag_status_text = "已停止剩餘掃描"
+                        self._diag_dirty = True
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _stop_auto_diagnosis(self) -> None:
+        self._diag_cancel_event.set()
+        self._diag_status_text = "正在停止掃描…"
+        self._diag_dirty = True
+
+    def _update_step2_summary(self) -> None:
+        selected = [e for e in self.draft_entries if e.selected and not e.error]
+        margin = float(self.freeze_keep_margin_input.value or 0.0) if self.freeze_keep_margin_input else 0.0
+        fix_cnt = sum(
+            1
+            for e in selected
+            if e.override.fix_timeline
+            or e.override.force_cfr
+            or e.override.optimize_seek
+            or count_active_freeze_segments(e.override, e.duration, margin) > 0
+        )
+        self.step2_summary_label.set_text(
+            f"已選 {len(selected)}/{len(self.draft_entries)} 項 · 需修復 {fix_cnt}"
+        )
+        self.step2_status_label.set_text(self._diag_status_text)
+        self.step2_stop_diag_btn.set_visibility(self._diag_running)
+        self.step2_rediag_btn.set_visibility(not self._diag_running)
+
     def _render_file_list(self) -> None:
+        """Render Step 2 detail-focused cards (explicitly without thumbnails)."""
         self.file_list_container.clear()
         ts_copy = self.mode_toggle.value == "ts" and bool(self.ts_copy_cb.value)
         is_bluray = self.mode_toggle.value == "bluray"
-        selected_entries = [e for e in self.draft_entries if e.selected and not e.error]
-        sub_count = sum(1 for e in selected_entries if e.override.subtitle_path)
-        trim_count = sum(1 for e in selected_entries if e.override.trim_enabled)
-        self.step2_summary_label.set_text(
-            f"已選 {len(selected_entries)}/{len(self.draft_entries)} 項 · 字幕 {sub_count} · 裁剪 {trim_count}"
-        )
+        is_ts_mode = self.mode_toggle.value == "ts"
+        self._update_step2_summary()
 
         with self.file_list_container:
             if not self.draft_entries:
@@ -801,24 +1227,23 @@ class VideoConverterApp:
                 with ui.element("div").classes(
                     "w-full rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-2 text-xs text-amber-800"
                 ):
-                    ui.label("提醒：目前為「TS 直接複製」模式，不會套用硬字幕燒錄與精準重編碼裁剪。")
+                    ui.label("提醒：目前為「TS 直接複製」模式，不會套用硬字幕燒錄、凍結清理與精準重編碼裁剪。")
 
             for idx, entry in enumerate(self.draft_entries):
+                is_local_file = os.path.isfile(entry.path)
                 with ui.element("div").classes(
                     "w-full rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-2.5"
                 ):
-                    # Top row: file name, probe info, remove button
+                    # Top row: file identity + rich metadata (no thumbnail per user request)
                     with ui.row().classes("w-full items-start justify-between gap-2"):
                         with ui.column().classes("gap-0.5 flex-1 min-w-0"):
-                            with ui.row().classes("items-center gap-2"):
+                            with ui.row().classes("items-center gap-2 flex-wrap"):
                                 if is_bluray and not entry.error:
                                     ui.checkbox(
                                         value=entry.selected,
                                         on_change=lambda ev, e=entry: self._toggle_entry_selected(e, bool(ev.value)),
                                     ).props("dense")
-                                ui.label(f"#{idx + 1}").classes(
-                                    "text-xs vc-mono text-slate-400"
-                                )
+                                ui.label(f"#{idx + 1}").classes("text-xs vc-mono text-slate-400")
                                 ui.label(entry.display_name).classes(
                                     "text-sm font-semibold text-slate-900 truncate vc-selectable"
                                 )
@@ -831,398 +1256,276 @@ class VideoConverterApp:
                                         "text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium"
                                     )
                             if entry.error:
-                                ui.label(f"⚠ {entry.error}").classes(
-                                    "text-xs text-rose-600 vc-selectable"
-                                )
+                                ui.label(f"⚠ {entry.error}").classes("text-xs text-rose-600 vc-selectable")
                             else:
-                                meta_parts = []
+                                meta = []
                                 if entry.width and entry.height:
-                                    meta_parts.append(f"{entry.width}×{entry.height}")
+                                    meta.append(f"{entry.width}×{entry.height}")
                                 if entry.codec:
-                                    meta_parts.append(entry.codec)
+                                    meta.append(entry.codec)
+                                if entry.pix_fmt:
+                                    meta.append(entry.pix_fmt)
+                                if entry.avg_fps > 0:
+                                    meta.append(f"{entry.avg_fps:.2f} fps")
                                 if entry.duration > 0:
-                                    meta_parts.append(f"時長 {format_timecode(entry.duration)}")
-                                if entry.bluray_size_bytes > 0:
-                                    gb = entry.bluray_size_bytes / (1024 ** 3)
-                                    meta_parts.append(f"約 {gb:.1f} GB")
-                                if entry.bluray_chapters > 0:
-                                    meta_parts.append(f"{entry.bluray_chapters} 章節")
-                                ui.label(" · ".join(meta_parts) or "就緒").classes(
-                                    "text-xs text-slate-500 vc-mono"
+                                    meta.append(format_timecode(entry.duration))
+                                sz = _format_bytes_short(entry.file_size or entry.bluray_size_bytes)
+                                if sz:
+                                    meta.append(sz)
+                                if entry.audio_summary:
+                                    meta.append(f"音訊 {entry.audio_summary}")
+                                if entry.subtitle_streams:
+                                    meta.append(f"內建字幕 {len(entry.subtitle_streams)} 軌")
+                                ui.label(" · ".join(meta) or "就緒").classes(
+                                    "text-xs text-slate-500 vc-mono vc-selectable"
                                 )
 
-                        ui.button(
-                            icon="delete_outline",
-                            on_click=lambda i=idx: self._remove_draft_entry(i),
-                        ).props("flat round dense color=negative").tooltip("移除此檔案")
+                        with ui.row().classes("items-center gap-1 shrink-0"):
+                            if is_local_file:
+                                ui.button(
+                                    icon="info_outline",
+                                    on_click=lambda e=entry: open_info_dialog(
+                                        video_path=e.path,
+                                        display_name=e.display_name,
+                                    ),
+                                ).props("flat round dense color=primary").tooltip("檢視完整影片資訊")
+                            ui.button(
+                                icon="delete_outline",
+                                on_click=lambda i=idx: self._remove_draft_entry(i),
+                            ).props("flat round dense color=negative").tooltip("移除此檔案")
 
-                    # Bottom row: subtitle & trim controls
-                    if not entry.error and entry.bluray_engine == "makemkv":
-                        ui.label(
-                            "提示：MakeMKV 會先解封裝為暫存 MKV；可在下一步選擇直接輸出 MKV（不二次轉檔）或套用全域編碼設定。"
-                        ).classes("text-xs text-slate-500")
-                    elif not entry.error:
-                        with ui.row().classes("w-full items-center gap-3 flex-wrap pt-1"):
-                            # Subtitle settings button (tight outline) + optional separate status badge
+                    if entry.error or entry.bluray_engine == "makemkv":
+                        if not entry.error:
+                            ui.label("MakeMKV 標題將於下一步指定直接輸出 MKV 或編碼卡片。").classes(
+                                "text-xs text-slate-500"
+                            )
+                        continue
+
+                    # Diagnosis badges row
+                    with ui.row().classes("w-full items-center gap-1.5 flex-wrap"):
+                        if entry.diag_phase == "quick":
+                            ui.label("正在分析影片結構…").classes(
+                                "text-xs px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200"
+                            )
+                        elif entry.diag_error:
+                            ui.label(f"診斷失敗：{entry.diag_error}").classes(
+                                "text-xs px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200"
+                            )
+                        elif entry.diag_report:
+                            for finding in entry.diag_report.findings:
+                                lbl = ui.label(finding.label).classes(
+                                    f"text-xs px-2 py-0.5 rounded-full {_finding_badge_cls(finding.severity)}"
+                                )
+                                if finding.detail:
+                                    lbl.tooltip(finding.detail)
+                        if entry.diag_phase == "freeze":
+                            ui.label(f"凍結掃描中 {entry.freeze_scan_pct:.0f}%").classes(
+                                "text-xs vc-mono px-2 py-0.5 rounded-full bg-violet-50 text-violet-700 border border-violet-200"
+                            )
+
+                    # Auto-checked repair flags + detail tool buttons (NO encoding controls here!)
+                    with ui.row().classes(
+                        "w-full items-center justify-between gap-3 flex-wrap pt-2 border-t border-slate-200/70"
+                    ):
+                        with ui.row().classes("items-center gap-3 flex-wrap"):
+                            ui.checkbox(
+                                "整理時間軸",
+                                value=bool(entry.override.fix_timeline),
+                                on_change=lambda ev, e=entry: self._set_entry_repair(e, "fix_timeline", bool(ev.value)),
+                            ).props("dense").classes("text-xs text-slate-700")
+
+                            if not is_ts_mode:
+                                cfr_label = (
+                                    f"強制 CFR ({entry.override.cfr_fps})"
+                                    if entry.override.cfr_fps
+                                    else "強制 CFR"
+                                )
+                                ui.checkbox(
+                                    cfr_label,
+                                    value=bool(entry.override.force_cfr),
+                                    on_change=lambda ev, e=entry: self._set_entry_repair(e, "force_cfr", bool(ev.value)),
+                                ).props("dense").classes("text-xs text-slate-700")
+
+                                ui.checkbox(
+                                    "短 GOP 拖曳優化",
+                                    value=bool(entry.override.optimize_seek),
+                                    on_change=lambda ev, e=entry: self._set_entry_repair(e, "optimize_seek", bool(ev.value)),
+                                ).props("dense").classes("text-xs text-slate-700")
+
+                                margin = float(self.freeze_keep_margin_input.value or 0.0)
+                                freeze_rm_cnt = count_active_freeze_segments(
+                                    entry.override, entry.duration, margin
+                                )
+                                if entry.override.freeze_segments is not None and freeze_rm_cnt > 0:
+                                    ui.checkbox(
+                                        f"清理凍結 ({freeze_rm_cnt} 段)",
+                                        value=True,
+                                        on_change=lambda ev, e=entry: self._toggle_entry_freeze(e, bool(ev.value)),
+                                    ).props("dense").classes("text-xs text-violet-700 font-medium")
+
+                        with ui.row().classes("items-center gap-2 flex-wrap"):
                             sub_summary = self._format_entry_subtitle_summary(entry)
-                            with ui.row().classes("items-center gap-2"):
-                                sub_btn = ui.button(
-                                    "字幕設定...",
-                                    icon="subtitles",
-                                    on_click=lambda e=entry: open_subtitle_dialog(
-                                        video_path=e.path,
-                                        duration=e.duration,
-                                        subtitle_streams=e.subtitle_streams,
-                                        override=e.override,
-                                        on_apply=self._render_file_list,
-                                    ),
-                                ).props("outline dense no-caps").classes(
-                                    "text-xs px-3 bg-white text-blue-700 border-slate-300"
-                                )
-                                if ts_copy:
-                                    sub_btn.disable()
-                                if sub_summary:
-                                    ui.label(sub_summary).classes(
-                                        "text-xs vc-mono px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 "
-                                        "border border-blue-200 max-w-[260px] truncate"
-                                    )
+                            sub_btn = ui.button(
+                                f"字幕設定 · {sub_summary}" if sub_summary else "字幕設定",
+                                icon="subtitles",
+                                on_click=lambda e=entry: open_subtitle_dialog(
+                                    video_path=e.path,
+                                    duration=e.duration,
+                                    subtitle_streams=e.subtitle_streams,
+                                    override=e.override,
+                                    on_apply=self._render_file_list,
+                                ),
+                            ).props("outline dense no-caps size=sm").classes(
+                                "text-xs px-2.5 bg-white text-blue-700 border-slate-300"
+                            )
+                            if ts_copy:
+                                sub_btn.disable()
 
-                            # Timeline trim button (tight outline) + optional separate status badge
-                            with ui.row().classes("items-center gap-2"):
-                                trim_btn = ui.button(
-                                    "裁剪時間軸..." if not entry.override.trim_enabled else "編輯裁剪",
-                                    icon="content_cut",
-                                    on_click=lambda e=entry: open_trim_dialog(
-                                        video_path=e.path,
-                                        duration=e.duration,
-                                        override=e.override,
-                                        preview_registry=self.preview_registry,
-                                        on_apply=self._render_file_list,
-                                    ),
-                                ).props("outline dense no-caps").classes(
-                                    "text-xs px-3 bg-white text-blue-700 border-slate-300"
-                                )
-                                if ts_copy or entry.duration <= 0 or not os.path.isfile(entry.path):
-                                    trim_btn.disable()
+                            trim_label = (
+                                "編輯裁剪" if entry.override.trim_enabled else "裁剪時間軸"
+                            )
+                            trim_btn = ui.button(
+                                trim_label,
+                                icon="content_cut",
+                                on_click=lambda e=entry: open_trim_dialog(
+                                    video_path=e.path,
+                                    duration=e.duration,
+                                    override=e.override,
+                                    preview_registry=self.preview_registry,
+                                    on_apply=self._on_freeze_dialog_applied,
+                                ),
+                            ).props("outline dense no-caps size=sm").classes(
+                                "text-xs px-2.5 bg-white text-blue-700 border-slate-300"
+                            )
+                            if ts_copy or entry.duration <= 0 or not is_local_file:
+                                trim_btn.disable()
 
-                                if entry.override.trim_enabled:
-                                    end_val = (
-                                        entry.duration
-                                        if entry.override.trim_end is None
-                                        else entry.override.trim_end
-                                    )
-                                    eff = compute_effective_duration(entry.duration, entry.override)
-                                    with ui.row().classes(
-                                        "items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 border border-blue-200"
-                                    ):
-                                        ui.label(
-                                            f"{format_timecode(entry.override.trim_start)} → "
-                                            f"{format_timecode(end_val)} ({format_timecode(eff)})"
-                                        ).classes("text-xs vc-mono text-blue-700")
-                                        ui.button(
-                                            icon="close",
-                                            on_click=lambda e=entry: self._clear_entry_trim(e),
-                                        ).props("flat round dense size=xs color=blue-7")
+                            freeze_btn = ui.button(
+                                "凍結預覽",
+                                icon="ac_unit",
+                                on_click=lambda e=entry: open_freeze_dialog(
+                                    video_path=e.path,
+                                    duration=e.duration,
+                                    override=e.override,
+                                    preview_registry=self.preview_registry,
+                                    default_noise=float(self.freeze_noise_input.value or 0.001),
+                                    default_min_duration=float(self.freeze_duration_input.value or 2.0),
+                                    default_keep_margin=float(self.freeze_keep_margin_input.value or 0.0),
+                                    on_apply=self._on_freeze_dialog_applied,
+                                ),
+                            ).props("outline dense no-caps size=sm").classes(
+                                "text-xs px-2.5 bg-white text-violet-700 border-slate-300"
+                            )
+                            if ts_copy or is_ts_mode or not is_local_file:
+                                freeze_btn.disable()
+
+    def _on_freeze_dialog_applied(self) -> None:
+        self._ensure_default_profile_assignments(respect_existing=False)
+        self._render_file_list()
+
+    def _set_entry_repair(self, entry: DraftEntry, attr: str, value: bool) -> None:
+        setattr(entry.override, attr, value)
+        if value and attr in ("force_cfr", "optimize_seek") and entry.override.profile_id == "copy":
+            entry.override.profile_id = "gpu_balanced"
+            entry.auto_profile_reason = "已開啟需重編碼修復，自動移至均衡推薦"
+            ui.notify(f"{entry.display_name} 需重新編碼，將於步驟 3 移至「GPU 均衡推薦」。", type="info")
+        self._update_step2_summary()
+
+    def _toggle_entry_freeze(self, entry: DraftEntry, enabled: bool) -> None:
+        if not entry.override.freeze_segments:
+            return
+        for seg in entry.override.freeze_segments:
+            seg.remove = enabled
+        self._update_step2_summary()
+        self._render_file_list()
 
     def _format_entry_subtitle_summary(self, entry: DraftEntry) -> str:
         ov = entry.override
-        offset_applies = bool(ov.subtitle_path) or ov.subtitle_mode == "soft"
-        offset_note = (
-            f" ({ov.subtitle_offset:+.1f}s)"
-            if offset_applies and abs(float(ov.subtitle_offset or 0.0)) > 1e-3
-            else ""
-        )
         if ov.subtitle_path:
-            mode_label = "硬字幕" if ov.subtitle_mode == "hard" else "軟字幕"
-            return f"外掛{mode_label}: {os.path.basename(ov.subtitle_path)}{offset_note}"
+            mode_label = "硬字幕" if ov.subtitle_mode == "hard" else "外掛軟"
+            return f"{mode_label}"
         if ov.subtitle_mode == "hard" and ov.burn_embedded_index is not None:
-            return f"硬燒內建 #{ov.burn_embedded_index}"
+            return f"硬燒#{ov.burn_embedded_index}"
         if ov.selected_embedded_indices is not None:
-            if not ov.selected_embedded_indices:
-                return "已移除內建字幕"
-            return f"保留內建 {len(ov.selected_embedded_indices)} 軌"
+            return "無字幕" if not ov.selected_embedded_indices else f"{len(ov.selected_embedded_indices)} 軌"
         if entry.subtitle_streams:
-            return f"內建 {len(entry.subtitle_streams)} 軌"
+            return f"{len(entry.subtitle_streams)} 軌"
         return ""
 
     def _toggle_entry_selected(self, entry: DraftEntry, selected: bool) -> None:
         entry.selected = selected
-        selected_entries = [e for e in self.draft_entries if e.selected and not e.error]
-        sub_count = sum(1 for e in selected_entries if e.override.subtitle_path)
-        trim_count = sum(1 for e in selected_entries if e.override.trim_enabled)
-        self.step2_summary_label.set_text(
-            f"已選 {len(selected_entries)}/{len(self.draft_entries)} 項 · 字幕 {sub_count} · 裁剪 {trim_count}"
-        )
+        self._update_step2_summary()
 
     def _remove_draft_entry(self, index: int) -> None:
         if 0 <= index < len(self.draft_entries):
             self.draft_entries.pop(index)
             self._render_file_list()
 
-    def _clear_entry_trim(self, entry: DraftEntry) -> None:
-        entry.override.trim_enabled = False
-        entry.override.trim_start = 0.0
-        entry.override.trim_end = None
-        self._render_file_list()
-
     def _go_step3(self) -> None:
         valid = [e for e in self.draft_entries if e.selected and not e.error]
         if not valid:
             ui.notify("請至少勾選一個有效的項目再繼續。", type="warning")
             return
+        self._ensure_default_profile_assignments(respect_existing=True)
         self.max_unlocked_step = max(self.max_unlocked_step, 3)
         self._show_step(3)
 
     # ------------------------------------------------------------------
-    # Step 3: Global Output & Encoding Settings
+    # Step 3: Scratch-style Drag-and-Drop Encoding Cards
     # ------------------------------------------------------------------
     def _build_step3(self) -> None:
-        with ui.column().classes("gap-0"):
-            ui.label("步驟 3：全域輸出與編碼設定").classes(
-                "text-base font-semibold text-slate-900"
-            )
-            ui.label("設定將套用至清單中的所有檔案，並自動儲存至 settings.json。").classes(
-                "text-xs text-slate-500"
-            )
-
-        # Output options card
-        with ui.element("div").classes(
-            "w-full rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3"
-        ):
-            ui.label("輸出位置與格式").classes("text-sm font-semibold text-slate-900")
-            with ui.element("div").classes("grid grid-cols-1 md:grid-cols-12 gap-3.5 w-full"):
-                with ui.column().classes("md:col-span-7 gap-1"):
-                    ui.label("輸出資料夾（留空則於原目錄建立子資料夾）").classes(
-                        "text-xs font-medium text-slate-700"
-                    )
-                    with ui.row().classes("w-full gap-2 no-wrap"):
-                        self.output_folder_input = (
-                            ui.input(
-                                value=self.settings.output_folder,
-                                placeholder="留空 → 例如 D:\\Videos\\original\\",
-                                on_change=self._on_setting_changed,
-                            )
-                            .props("outlined dense")
-                            .classes("flex-1 text-xs vc-mono bg-white")
-                        )
-                        ui.button(
-                            "選擇資料夾...", on_click=self._on_browse_output
-                        ).props("outline dense no-caps").classes(
-                            "text-xs px-3 whitespace-nowrap text-slate-700 bg-white"
-                        )
-
-                with ui.column().classes("md:col-span-2 gap-1"):
-                    ui.label("輸出格式").classes("text-xs font-medium text-slate-700")
-                    self.extension_select = (
-                        ui.select(
-                            options=list(OUTPUT_EXTENSIONS),
-                            value=self.settings.extension,
-                            on_change=self._on_setting_changed,
-                        )
-                        .props("outlined dense")
-                        .classes("w-full text-xs bg-white")
-                    )
-
-                with ui.element("div").classes("md:col-span-3 flex items-end pb-1"):
-                    self.no_overwrite_cb = ui.checkbox(
-                        "檔案已存在時自動改名",
-                        value=self.settings.no_overwrite,
-                        on_change=self._on_setting_changed,
-                    ).classes("text-xs text-slate-700")
-
-            with ui.element("div").classes(
-                "w-full rounded-lg bg-cyan-50 border border-cyan-200 px-3.5 py-2 "
-                "flex flex-wrap items-center justify-between gap-2"
-            ) as self.makemkv_direct_row:
-                self.makemkv_direct_cb = ui.checkbox(
-                    "MakeMKV 解封裝後直接輸出 MKV（不二次轉檔）",
-                    value=self.settings.makemkv_direct_mkv,
-                    on_change=self._on_setting_changed,
-                ).classes("text-xs text-cyan-900 font-medium")
+        with ui.row().classes("w-full items-start justify-between gap-2 flex-wrap"):
+            with ui.column().classes("gap-0"):
+                ui.label("步驟 3：編碼分組（拖曳影片至對應卡片）").classes(
+                    "text-base font-semibold text-slate-900"
+                )
                 ui.label(
-                    "僅套用 MakeMKV 項目；略過解析度、編碼與輸出格式設定"
-                ).classes("text-xs text-cyan-700")
+                    "每張卡片整合基礎與進階編碼設定。拖移含縮圖的影片長條即可切換編碼策略（或用右側選單快速移動）。"
+                ).classes("text-xs text-slate-500")
+            with ui.row().classes("items-center gap-2 flex-wrap"):
+                ui.button(
+                    "依診斷自動歸類",
+                    icon="auto_fix_high",
+                    on_click=self._auto_sort_profiles,
+                ).props("outline dense no-caps").classes("text-xs px-3 text-slate-700 border-slate-300")
+                ui.button(
+                    "新增自訂編碼卡",
+                    icon="add",
+                    on_click=self._add_custom_profile,
+                ).props("unelevated dense no-caps color=primary").classes("text-xs px-3")
 
-            with ui.element("div").classes(
-                "w-full rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-2 text-xs text-amber-800"
-            ) as self.avi_warning_banner:
-                ui.label("⚠️ AVI 對 AAC 音訊與 HEVC/AV1 影片相容性不佳，建議改用 .mp4 或 .mkv。")
-
-        # Quality & encoding card
         with ui.element("div").classes(
-            "w-full rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3"
-        ) as self.encode_card:
-            with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
-                ui.label("畫質與編碼").classes("text-sm font-semibold text-slate-900")
-                with ui.element("div").classes(
-                    "bg-white px-3 py-1 rounded-lg border border-slate-200"
-                ):
-                    self.use_gpu_cb = ui.checkbox(
-                        "使用 GPU 加速 (NVIDIA NVENC)",
-                        value=False,
-                        on_change=self._on_setting_changed,
-                    ).classes("text-xs font-medium text-slate-800")
-                    self.use_gpu_cb.disable()
+            "w-full rounded-lg bg-cyan-50 border border-cyan-200 px-3.5 py-2 "
+            "flex flex-wrap items-center justify-between gap-2"
+        ) as self.makemkv_direct_row:
+            self.makemkv_direct_cb = ui.checkbox(
+                "MakeMKV 解封裝後直接輸出 MKV（不二次轉檔）",
+                value=self.settings.makemkv_direct_mkv,
+                on_change=self._on_setting_changed,
+            ).classes("text-xs text-cyan-900 font-medium")
+            ui.label("僅套用 MakeMKV 項目").classes("text-xs text-cyan-700")
 
-            with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 w-full"):
-                with ui.column().classes("gap-1") as self.gpu_encoder_wrap:
-                    ui.label("GPU 編碼器").classes("text-xs font-medium text-slate-700")
-                    self.gpu_encoder_select = (
-                        ui.select(
-                            options=["hevc_nvenc"],
-                            value="hevc_nvenc",
-                            on_change=self._on_setting_changed,
-                        )
-                        .props("outlined dense")
-                        .classes("w-full text-xs vc-mono bg-white")
-                    )
+        with ui.row().classes(
+            "w-full rounded-lg bg-blue-50 border border-blue-200 px-3.5 py-2 items-center justify-between gap-2 flex-wrap"
+        ) as self.step3_selection_bar:
+            self.step3_selection_label = ui.label("").classes(
+                "text-xs font-semibold text-blue-800"
+            )
+            with ui.row().classes("items-center gap-2"):
+                ui.button(
+                    "結合所選為一檔",
+                    icon="link",
+                    on_click=self._link_selected_entries,
+                ).props("unelevated dense no-caps size=sm color=primary").classes("text-xs px-2.5")
+                ui.button(
+                    "取消選取",
+                    on_click=self._clear_step3_selection,
+                ).props("outline dense no-caps size=sm").classes("text-xs px-2.5 bg-white text-slate-700 border-slate-300")
+        self.step3_selection_bar.set_visibility(False)
 
-                with ui.column().classes("gap-1"):
-                    ui.label("品質預設 (Preset)").classes("text-xs font-medium text-slate-700")
-                    self.preset_select = (
-                        ui.select(
-                            options=QUALITY_LEVELS,
-                            value=self.settings.quality_level,
-                            on_change=self._on_setting_changed,
-                        )
-                        .props("outlined dense")
-                        .classes("w-full text-xs bg-white")
-                    )
-                    self.preset_hint = ui.label("").classes("text-xs text-slate-400")
-
-                with ui.column().classes("gap-1"):
-                    ui.label("目標短邊解析度 (px)").classes("text-xs font-medium text-slate-700")
-                    self.target_side_input = (
-                        ui.number(
-                            value=self.settings.target_side,
-                            min=144,
-                            max=4320,
-                            step=2,
-                            precision=0,
-                            on_change=self._on_setting_changed,
-                        )
-                        .props("outlined dense")
-                        .classes("w-full text-xs vc-mono bg-white")
-                    )
-                    self.keep_res_cb = ui.checkbox(
-                        "維持原始解析度",
-                        value=self.settings.keep_res,
-                        on_change=self._on_setting_changed,
-                    ).classes("text-xs text-slate-600")
-
-                with ui.column().classes("gap-1 justify-center"):
-                    self.keep_subtitles_cb = ui.checkbox(
-                        "保留內建字幕軌",
-                        value=self.settings.keep_subtitles,
-                        on_change=self._on_setting_changed,
-                    ).classes("text-xs text-slate-700")
-                    ui.label("未掛載外掛字幕時生效。").classes("text-xs text-slate-400")
-
-        # Rate control card
-        with ui.element("div").classes(
-            "w-full rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3"
-        ) as self.rate_card:
-            with ui.row().classes("w-full items-center justify-between gap-2"):
-                ui.label("碼率控制").classes("text-sm font-semibold text-slate-900")
-                self.pass_mode_toggle = ui.toggle(
-                    {"single": "單階段編碼", "twopass": "兩階段編碼"},
-                    value=self.settings.pass_mode,
-                    on_change=self._on_setting_changed,
-                ).props("no-caps dense unelevated").classes("vc-segmented")
-
-            with ui.column().classes("w-full gap-3") as self.singlepass_panel:
-                self.rate_mode_toggle = ui.radio(
-                    {"crf": "CRF / CQ 恆定品質", "vbr": "VBR 變動位元率"},
-                    value=self.settings.rate_mode,
-                    on_change=self._on_setting_changed,
-                ).props("inline dense").classes("text-xs font-medium text-slate-700")
-
-                with ui.element("div").classes(
-                    "grid grid-cols-1 sm:grid-cols-3 gap-4 w-full"
-                ) as self.crf_fields:
-                    with ui.column().classes("gap-1"):
-                        ui.label("品質值 (CRF / CQ，越小越清晰)").classes(
-                            "text-xs font-medium text-slate-700"
-                        )
-                        self.crf_input = (
-                            ui.number(
-                                value=self.settings.crf,
-                                min=0,
-                                max=51,
-                                step=1,
-                                precision=0,
-                                on_change=self._on_setting_changed,
-                            )
-                            .props("outlined dense")
-                            .classes("w-full text-xs vc-mono bg-white")
-                        )
-                    with ui.column().classes("gap-1"):
-                        ui.label("最大位元率 (選填)").classes("text-xs font-medium text-slate-700")
-                        self.crf_maxrate_input = (
-                            ui.input(
-                                value=self.settings.crf_maxrate,
-                                placeholder="例如 8M",
-                                on_change=self._on_setting_changed,
-                            )
-                            .props("outlined dense")
-                            .classes("w-full text-xs vc-mono bg-white")
-                        )
-                    with ui.column().classes("gap-1"):
-                        ui.label("緩衝區大小 (選填)").classes("text-xs font-medium text-slate-700")
-                        self.crf_bufsize_input = (
-                            ui.input(
-                                value=self.settings.crf_bufsize,
-                                placeholder="例如 16M",
-                                on_change=self._on_setting_changed,
-                            )
-                            .props("outlined dense")
-                            .classes("w-full text-xs vc-mono bg-white")
-                        )
-
-                with ui.element("div").classes(
-                    "grid grid-cols-2 sm:grid-cols-4 gap-3 w-full"
-                ) as self.vbr_fields:
-                    with ui.column().classes("gap-1"):
-                        ui.label("目標位元率").classes("text-xs font-medium text-slate-700")
-                        self.vbr_target_input = (
-                            ui.input(value=self.settings.vbr_target, on_change=self._on_setting_changed)
-                            .props("outlined dense")
-                            .classes("w-full text-xs vc-mono bg-white")
-                        )
-                    with ui.column().classes("gap-1"):
-                        ui.label("最小位元率").classes("text-xs font-medium text-slate-700")
-                        self.vbr_min_input = (
-                            ui.input(value=self.settings.vbr_min, on_change=self._on_setting_changed)
-                            .props("outlined dense")
-                            .classes("w-full text-xs vc-mono bg-white")
-                        )
-                    with ui.column().classes("gap-1"):
-                        ui.label("最大位元率").classes("text-xs font-medium text-slate-700")
-                        self.vbr_max_input = (
-                            ui.input(value=self.settings.vbr_max, on_change=self._on_setting_changed)
-                            .props("outlined dense")
-                            .classes("w-full text-xs vc-mono bg-white")
-                        )
-                    with ui.column().classes("gap-1"):
-                        ui.label("緩衝區大小").classes("text-xs font-medium text-slate-700")
-                        self.vbr_buf_input = (
-                            ui.input(value=self.settings.vbr_buf, on_change=self._on_setting_changed)
-                            .props("outlined dense")
-                            .classes("w-full text-xs vc-mono bg-white")
-                        )
-
-            with ui.column().classes("w-full gap-2") as self.twopass_panel:
-                with ui.column().classes("gap-1 max-w-xs w-full"):
-                    ui.label("目標位元率").classes("text-xs font-medium text-slate-700")
-                    self.bitrate_2pass_input = (
-                        ui.input(value=self.settings.bitrate_2pass, on_change=self._on_setting_changed)
-                        .props("outlined dense")
-                        .classes("w-full text-xs vc-mono bg-white")
-                    )
-                with ui.element("div").classes(
-                    "w-full rounded-lg bg-blue-50 border border-blue-200 px-3 py-2 text-xs text-blue-700"
-                ) as self.twopass_gpu_note:
-                    ui.label("ℹ️ GPU 模式下兩階段會以高品質單階段 VBR（2× bufsize）執行。")
+        self.profile_board_container = ui.element("div").classes(
+            "grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 w-full items-start"
+        )
 
         with ui.row().classes(
             "w-full items-center justify-between pt-3 border-t border-slate-100"
@@ -1235,48 +1538,406 @@ class VideoConverterApp:
                 on_click=self._go_step4,
             ).props("no-caps unelevated color=primary icon-right=arrow_forward").classes("px-5 py-2 text-sm font-medium")
 
+    def _ensure_default_profile_assignments(self, respect_existing: bool = True) -> None:
+        valid_ids = {p.id for p in self.profiles}
+        default_ext = str(self.extension_select.value or self.settings.extension or ".mp4")
+        for entry in self.draft_entries:
+            if entry.error:
+                continue
+            if respect_existing and entry.override.profile_id in valid_ids:
+                continue
+            if entry.bluray_engine == "makemkv":
+                entry.override.profile_id = "copy" if self.settings.makemkv_direct_mkv else "gpu_balanced"
+                entry.auto_profile_reason = "MakeMKV 標題預設分組"
+                continue
+            detail = entry.diag_report.detail if entry.diag_report else None
+            pid, reason = recommend_default_profile_id(
+                entry.override, detail=detail, target_extension=default_ext
+            )
+            entry.override.profile_id = pid if pid in valid_ids else "gpu_balanced"
+            entry.auto_profile_reason = reason
+
+    def _auto_sort_profiles(self) -> None:
+        self._ensure_default_profile_assignments(respect_existing=False)
+        self._render_step3()
+        ui.notify("已依診斷結果重新自動歸類所有影片。", type="positive")
+
+    def _add_custom_profile(self) -> None:
+        idx = self._custom_profile_counter
+        self._custom_profile_counter += 1
+        color = CUSTOM_PROFILE_COLORS[(idx - 1) % len(CUSTOM_PROFILE_COLORS)]
+        new_id = f"custom_{idx}"
+        enc = (
+            self._usable_gpu_encoders_ui[0]
+            if self._gpu_available_ui and self._usable_gpu_encoders_ui
+            else "hevc_nvenc"
+        )
+        self.profiles.append(
+            EncodingProfile(
+                id=new_id,
+                name=f"自訂編碼組 {idx}",
+                is_copy=False,
+                color=color,
+                description="自訂參數",
+                is_builtin=False,
+                use_gpu=self._gpu_available_ui,
+                gpu_encoder=enc,
+                quality_level="medium",
+                crf=22,
+                keep_res=True,
+                gop_seconds=float(self.settings.gop_seconds or 2.0),
+            )
+        )
+        self._expanded_profiles.add(new_id)
+        self._persist_profiles()
+        self._render_step3()
+
+    def _delete_profile(self, profile_id: str) -> None:
+        for entry in self.draft_entries:
+            if entry.override.profile_id == profile_id:
+                entry.override.profile_id = "gpu_balanced"
+        self.profiles = [p for p in self.profiles if p.id != profile_id]
+        self._expanded_profiles.discard(profile_id)
+        self._persist_profiles()
+        self._render_step3()
+
+    def _persist_profiles(self) -> None:
+        try:
+            save_settings(self.settings, profiles=self.profiles)
+        except OSError as exc:
+            self.manager.append_log(f"警告：無法儲存編碼設定至 settings.json：{exc}")
+
+    def _on_profile_structural_changed(self) -> None:
+        self._persist_profiles()
+        self._render_step3()
+
+    def _toggle_profile_expand(self, profile_id: str) -> None:
+        if profile_id in self._expanded_profiles:
+            self._expanded_profiles.discard(profile_id)
+        else:
+            self._expanded_profiles.add(profile_id)
+        self._render_step3()
+
+    def _toggle_step3_select(self, entry_idx: int, selected: bool) -> None:
+        if selected:
+            self._step3_selected_indices.add(entry_idx)
+        else:
+            self._step3_selected_indices.discard(entry_idx)
+        self._render_step3()
+
+    def _clear_step3_selection(self) -> None:
+        self._step3_selected_indices.clear()
+        self._render_step3()
+
+    def _cleanup_singleton_merge_groups(self) -> None:
+        """Dissolve any merge_group_id that no longer has >=2 adjacent members in the same card."""
+        groups: Dict[str, List[int]] = {}
+        for idx, entry in enumerate(self.draft_entries):
+            gid = (entry.override.merge_group_id or "").strip()
+            if gid and entry.selected and not entry.error:
+                groups.setdefault(gid, []).append(idx)
+        for gid, idxs in groups.items():
+            # Verify all belong to the same profile and are contiguous within that profile.
+            if len(idxs) < 2:
+                for i in idxs:
+                    self.draft_entries[i].override.merge_group_id = ""
+                continue
+            pids = {self.draft_entries[i].override.profile_id for i in idxs}
+            if len(pids) != 1:
+                for i in idxs:
+                    self.draft_entries[i].override.merge_group_id = ""
+                continue
+            pid = next(iter(pids))
+            prof_order = [
+                i for i, e in enumerate(self.draft_entries)
+                if e.selected and not e.error and (e.override.profile_id or "gpu_balanced") == pid
+            ]
+            positions = [prof_order.index(i) for i in idxs if i in prof_order]
+            if len(positions) < 2 or positions != list(range(min(positions), max(positions) + 1)):
+                for i in idxs:
+                    self.draft_entries[i].override.merge_group_id = ""
+
+    def _link_adjacent_entries(self, idx_a: int, idx_b: int) -> None:
+        if not (0 <= idx_a < len(self.draft_entries) and 0 <= idx_b < len(self.draft_entries)):
+            return
+        ea = self.draft_entries[idx_a]
+        eb = self.draft_entries[idx_b]
+        gid_a = (ea.override.merge_group_id or "").strip()
+        gid_b = (eb.override.merge_group_id or "").strip()
+        if gid_a and gid_b and gid_a != gid_b:
+            for e in self.draft_entries:
+                if e.override.merge_group_id == gid_b:
+                    e.override.merge_group_id = gid_a
+        elif gid_a:
+            eb.override.merge_group_id = gid_a
+        elif gid_b:
+            ea.override.merge_group_id = gid_b
+        else:
+            new_gid = f"merge_{self._merge_group_counter}"
+            self._merge_group_counter += 1
+            ea.override.merge_group_id = new_gid
+            eb.override.merge_group_id = new_gid
+        self._cleanup_singleton_merge_groups()
+        self._render_step3()
+
+    def _link_selected_entries(self) -> None:
+        ordered = sorted(
+            i for i in self._step3_selected_indices
+            if 0 <= i < len(self.draft_entries) and self.draft_entries[i].selected and not self.draft_entries[i].error
+        )
+        if len(ordered) < 2:
+            ui.notify("請先勾選至少 2 部同一卡片的影片。", type="warning")
+            return
+        pids = {self.draft_entries[i].override.profile_id or "gpu_balanced" for i in ordered}
+        if len(pids) != 1:
+            ui.notify("請將要合併的影片先拖移到同一張編碼卡片內。", type="warning")
+            return
+        # Move selected items together right at the first selected position so they are contiguous.
+        first_pos = ordered[0]
+        selected_set = set(ordered)
+        moving = [self.draft_entries[i] for i in ordered]
+        remaining = [e for i, e in enumerate(self.draft_entries) if i not in selected_set]
+        insert_at = min(first_pos, len(remaining))
+        new_gid = f"merge_{self._merge_group_counter}"
+        self._merge_group_counter += 1
+        for e in moving:
+            e.override.merge_group_id = new_gid
+        self.draft_entries = remaining[:insert_at] + moving + remaining[insert_at:]
+        self._step3_selected_indices.clear()
+        self._cleanup_singleton_merge_groups()
+        self._render_step3()
+        ui.notify(f"已將 {len(moving)} 部影片結合為單一合併輸出（依排列順序）。", type="positive")
+
+    def _unmerge_group(self, gid: str) -> None:
+        for e in self.draft_entries:
+            if e.override.merge_group_id == gid:
+                e.override.merge_group_id = ""
+        self._render_step3()
+
+    def _on_profile_drop_event(self, ev) -> None:
+        args = ev.args or {}
+        try:
+            entry_idx = int(args.get("entry_idx"))
+            target_pid = str(args.get("profile_id") or "")
+        except (TypeError, ValueError):
+            return
+        raw_target_idx = args.get("target_idx")
+        target_idx: Optional[int] = None
+        if raw_target_idx is not None:
+            try:
+                target_idx = int(raw_target_idx)
+            except (TypeError, ValueError):
+                target_idx = None
+        position = str(args.get("position") or "append")
+        self._move_entries_to_profile(entry_idx, target_pid, target_idx, position)
+
+    def _move_entries_to_profile(
+        self,
+        dragged_idx: int,
+        target_pid: str,
+        target_idx: Optional[int] = None,
+        position: str = "append",
+    ) -> None:
+        if not (0 <= dragged_idx < len(self.draft_entries)):
+            return
+        target = next((p for p in self.profiles if p.id == target_pid), None)
+        if not target:
+            return
+
+        if dragged_idx in self._step3_selected_indices:
+            moving_indices = sorted(
+                i for i in self._step3_selected_indices if 0 <= i < len(self.draft_entries)
+            )
+        else:
+            moving_indices = [dragged_idx]
+
+        moving_entries = [self.draft_entries[i] for i in moving_indices]
+
+        # Conflict guard when dragging into stream-copy profile
+        if target.is_copy:
+            default_ext = str(self.extension_select.value or self.settings.extension or ".mp4")
+            conflicted = []
+            for e in moving_entries:
+                reasons = needs_reencode_reasons(
+                    e.override,
+                    detail=(e.diag_report.detail if e.diag_report else None),
+                    target_extension=(target.extension_override or default_ext),
+                    duration=e.duration,
+                    keep_margin=float(self.freeze_keep_margin_input.value or 0.0),
+                )
+                if reasons:
+                    conflicted.append((e, reasons))
+            if conflicted:
+                self._confirm_force_copy_multi(
+                    moving_indices, target, conflicted, target_idx, position
+                )
+                return
+
+        self._apply_move_entries(moving_indices, target, target_idx, position)
+
+    def _apply_move_entries(
+        self,
+        moving_indices: List[int],
+        target: EncodingProfile,
+        target_idx: Optional[int],
+        position: str,
+    ) -> None:
+        moving_set = set(moving_indices)
+        moving_entries = [self.draft_entries[i] for i in moving_indices]
+        anchor_entry = (
+            self.draft_entries[target_idx]
+            if (target_idx is not None and 0 <= target_idx < len(self.draft_entries) and target_idx not in moving_set)
+            else None
+        )
+
+        # If moving across cards or changing position out of a group, clear stale merge links.
+        moving_gids = {e.override.merge_group_id for e in moving_entries if e.override.merge_group_id}
+        for e in moving_entries:
+            if e.override.profile_id != target.id or anchor_entry is not None:
+                e.override.merge_group_id = ""
+            e.override.profile_id = target.id
+            e.override.stream_copy = target.is_copy
+            e.auto_profile_reason = f"手動移至「{target.name}」"
+
+        remaining = [e for i, e in enumerate(self.draft_entries) if i not in moving_set]
+        if anchor_entry is not None and anchor_entry in remaining:
+            anchor_pos = remaining.index(anchor_entry)
+            insert_at = anchor_pos if position == "before" else anchor_pos + 1
+            new_list = remaining[:insert_at] + moving_entries + remaining[insert_at:]
+        else:
+            new_list = remaining + moving_entries
+
+        self.draft_entries = new_list
+        if moving_gids:
+            self._cleanup_singleton_merge_groups()
+        self._step3_selected_indices.clear()
+        self._render_step3()
+
+    def _confirm_force_copy_multi(
+        self,
+        moving_indices: List[int],
+        target: EncodingProfile,
+        conflicted: List[tuple],
+        target_idx: Optional[int],
+        position: str,
+    ) -> None:
+        with ui.context.client.layout:
+            dialog = ui.dialog()
+
+        def _force() -> None:
+            for entry, _ in conflicted:
+                entry.override.force_cfr = False
+                entry.override.optimize_seek = False
+                if entry.override.freeze_segments:
+                    for seg in entry.override.freeze_segments:
+                        seg.remove = False
+            dialog.close()
+            self._apply_move_entries(moving_indices, target, target_idx, position)
+
+        def _cancel() -> None:
+            dialog.close()
+            self._render_step3()
+
+        with dialog, ui.card().classes("p-5 max-w-md w-full gap-3"):
+            ui.label("無法套用免重新編碼的修復項目").classes(
+                "text-base font-semibold text-slate-900"
+            )
+            for entry, reasons in conflicted[:5]:
+                ui.label(f"• {entry.display_name}：{'、'.join(reasons)}").classes(
+                    "text-xs vc-mono text-amber-800"
+                )
+            if len(conflicted) > 5:
+                ui.label(f"…等共 {len(conflicted)} 部影片").classes("text-xs text-slate-500")
+            ui.label("若強制移入「免重新編碼」，上述修復項目將會被取消。").classes(
+                "text-xs text-slate-500"
+            )
+            with ui.row().classes("w-full justify-end gap-2 mt-1"):
+                ui.button("取消移動", on_click=_cancel).props("outline dense no-caps")
+                ui.button("仍要移入並略過修復", on_click=_force).props(
+                    "unelevated dense no-caps color=warning"
+                )
+        dialog.open()
+
+    def _render_step3(self) -> None:
+        selected = [e for e in self.draft_entries if e.selected and not e.error]
+        has_makemkv = any(e.bluray_engine == "makemkv" for e in selected)
+        self.makemkv_direct_row.set_visibility(has_makemkv)
+        self._step3_selected_indices = {
+            i for i in self._step3_selected_indices
+            if 0 <= i < len(self.draft_entries) and self.draft_entries[i].selected and not self.draft_entries[i].error
+        }
+        sel_cnt = len(self._step3_selected_indices)
+        if sel_cnt > 0:
+            self.step3_selection_label.set_text(
+                f"已選 {sel_cnt} 部影片（拖曳任一已勾選方塊即可整批移動）"
+            )
+            self.step3_selection_bar.set_visibility(True)
+        else:
+            self.step3_selection_bar.set_visibility(False)
+
+        render_profile_board(
+            container=self.profile_board_container,
+            profiles=self.profiles,
+            entries=self.draft_entries,
+            expanded_ids=self._expanded_profiles,
+            selected_indices=self._step3_selected_indices,
+            preview_registry=self.preview_registry,
+            gpu_available=self._gpu_available_ui,
+            usable_gpu_encoders=self._usable_gpu_encoders_ui,
+            default_ext=str(self.extension_select.value or self.settings.extension or ".mp4"),
+            on_toggle_expand=self._toggle_profile_expand,
+            on_profile_changed=self._on_profile_structural_changed,
+            on_profile_value_changed=self._persist_profiles,
+            on_delete_profile=self._delete_profile,
+            on_toggle_select=self._toggle_step3_select,
+            on_link_adjacent=self._link_adjacent_entries,
+            on_unmerge_group=self._unmerge_group,
+        )
+
     def _go_step4(self) -> None:
         settings = self._collect_settings()
         valid = [e for e in self.draft_entries if e.selected and not e.error]
         if not valid:
             ui.notify("請至少勾選一個有效的項目再繼續。", type="warning")
             return
-        if not self._is_all_makemkv_direct(settings, valid):
-            err = validate_bitrate_settings(settings)
-            if err:
-                ui.notify(err, type="warning")
-                return
+        profile_map = {p.id: p for p in self.profiles}
+        for e in valid:
+            prof = profile_map.get(e.override.profile_id)
+            eff_s, is_copy = apply_profile_to_settings(settings, prof)
+            if e.bluray_engine == "makemkv" and settings.makemkv_direct_mkv:
+                continue
+            if not is_copy and not settings.is_ts_stream_copy():
+                err = validate_bitrate_settings(eff_s)
+                if err:
+                    prefix = f"「{prof.name}」：" if prof else ""
+                    ui.notify(f"{prefix}{err}", type="warning")
+                    return
         self.max_unlocked_step = max(self.max_unlocked_step, 4)
         self._show_step(4)
 
     # ------------------------------------------------------------------
-    # Step 4: Confirm Summary & Progress
+    # Step 4: Grouped Confirmation & Progress
     # ------------------------------------------------------------------
     def _build_step4(self) -> None:
-        # Pre-run confirmation summary card
         with ui.column().classes("w-full gap-4") as self.confirm_card:
-            ui.label("步驟 4：確認設定並開始轉檔").classes(
+            ui.label("步驟 4：確認分組並開始轉檔").classes(
                 "text-base font-semibold text-slate-900"
             )
-            self.confirm_summary_container = ui.column().classes(
-                "w-full rounded-xl border border-slate-200 bg-slate-50/60 p-4 gap-2"
-            )
+            self.confirm_summary_container = ui.column().classes("w-full gap-3")
             with ui.row().classes(
                 "w-full items-center justify-between pt-2 border-t border-slate-100"
             ):
                 ui.button(
-                    "上一步", icon="arrow_back", on_click=lambda: self._show_step(3)
+                    "返回調整分組", icon="arrow_back", on_click=lambda: self._show_step(3)
                 ).props("outline no-caps").classes("text-xs px-4 text-slate-700")
                 self.start_btn = ui.button(
                     "開始批次轉檔", icon="play_arrow", on_click=self._on_start_clicked
                 ).props("no-caps unelevated color=primary").classes("px-6 py-2 text-sm font-medium")
 
-        # Active / Finished progress card
         with ui.column().classes("w-full gap-4") as self.progress_card:
             with ui.element("div").classes(
                 "relative overflow-hidden w-full rounded-xl border border-slate-200 bg-slate-50/60 p-4 pt-5 space-y-3"
             ):
-                # Ultra-thin glowing line along top edge representing overall batch progress.
                 with ui.element("div").classes("vc-overall-topline-track"):
                     self.overall_topline_fill = ui.element("div").classes(
                         "vc-overall-topline-fill"
@@ -1299,7 +1960,6 @@ class VideoConverterApp:
                             "text-blue-600 font-semibold"
                         )
 
-                # Smooth continuous bar showing current file progress (float width).
                 with ui.element("div").classes("vc-progress-track"):
                     self.current_progress_fill = ui.element("div").classes(
                         "vc-progress-fill"
@@ -1333,66 +1993,105 @@ class VideoConverterApp:
                     "w-full divide-y divide-slate-100 gap-0"
                 )
 
+    def _group_profile_runs(self, members: List[DraftEntry]) -> List[List[DraftEntry]]:
+        runs: List[List[DraftEntry]] = []
+        for entry in members:
+            gid = (entry.override.merge_group_id or "").strip()
+            if gid and runs and (runs[-1][0].override.merge_group_id or "").strip() == gid:
+                runs[-1].append(entry)
+            else:
+                runs.append([entry])
+        return runs
+
     def _render_confirm_summary(self) -> None:
         settings = self._collect_settings()
         valid = [e for e in self.draft_entries if e.selected and not e.error]
-        sub_count = sum(1 for e in valid if e.override.subtitle_path)
-        trim_count = sum(1 for e in valid if e.override.trim_enabled)
-        mkv_count = sum(1 for e in valid if e.bluray_engine == "makemkv")
-        other_count = len(valid) - mkv_count
-        direct_mkv = bool(settings.makemkv_direct_mkv and mkv_count > 0)
-        all_direct = self._is_all_makemkv_direct(settings, valid)
-
-        encoder_desc = (
-            "TS 直接複製（不重編碼）"
-            if settings.is_ts_stream_copy()
-            else (
-                f"{settings.gpu_encoder} (NVENC)"
-                if settings.use_gpu
-                else "libx264 (CPU)"
-            )
-        )
-        if direct_mkv:
-            if all_direct:
-                encoder_desc = (
-                    f"MakeMKV 解封裝 ({mkv_count} 項) → 直接輸出 MKV（不二次轉檔）"
-                )
-            else:
-                encoder_desc = (
-                    f"MakeMKV 解封裝 ({mkv_count} 項) → 直接輸出 MKV；"
-                    f"其餘 {other_count} 項 → {encoder_desc}"
-                )
-        elif mkv_count:
-            encoder_desc = f"MakeMKV 解封裝 ({mkv_count} 項) → {encoder_desc}"
-
-        if all_direct:
-            format_desc = ".mkv（MakeMKV 直接輸出）"
-        elif direct_mkv:
-            format_desc = f"{settings.extension}（MakeMKV 項目直接輸出 .mkv）"
-        else:
-            format_desc = settings.extension
-
-        if all_direct:
-            res_desc = "原始解析度（MakeMKV 直接輸出）"
-        else:
-            res_desc = "維持原始解析度" if settings.keep_res else f"短邊 {settings.target_side}px"
-            if direct_mkv:
-                res_desc += "（MakeMKV 項目維持原始解析度）"
+        default_ext = settings.extension
         out_desc = settings.output_folder or "原目錄子資料夾"
 
         self.confirm_summary_container.clear()
         with self.confirm_summary_container:
-            for label, val in [
-                ("待處理檔案數", f"{len(valid)} 個（外掛字幕 {sub_count}、裁剪 {trim_count}）"),
-                ("輸出格式", format_desc),
-                ("輸出位置", out_desc),
-                ("編碼器", encoder_desc),
-                ("解析度", res_desc),
-                ("同名處理", "自動改名" if settings.no_overwrite else "覆寫"),
-            ]:
-                with ui.row().classes("w-full items-center justify-between text-xs py-1"):
-                    ui.label(label).classes("text-slate-500")
-                    ui.label(val).classes("font-medium text-slate-900 vc-mono vc-selectable")
+            total_jobs = 0
+            for profile in self.profiles:
+                members = [
+                    e for e in valid if (e.override.profile_id or "gpu_balanced") == profile.id
+                ]
+                total_jobs += len(self._group_profile_runs(members))
+
+            with ui.row().classes(
+                "w-full rounded-xl border border-slate-200 bg-slate-50/60 px-4 py-3 text-xs vc-mono gap-x-6 gap-y-1 flex-wrap"
+            ):
+                ui.label(f"輸入檔案：{len(valid)}")
+                ui.label(f"輸出任務：{total_jobs}")
+                ui.label(f"預設輸出：{out_desc}")
+                ui.label(f"預設格式：{default_ext}")
+                ui.label(f"同名處理：{'自動改名' if settings.no_overwrite else '覆寫'}")
+
+            for profile in self.profiles:
+                members = [
+                    e
+                    for e in valid
+                    if (e.override.profile_id or "gpu_balanced") == profile.id
+                ]
+                if not members:
+                    continue
+                runs = self._group_profile_runs(members)
+                with ui.column().classes(
+                    "w-full rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 gap-2"
+                ):
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap text-xs"):
+                        with ui.row().classes("items-center gap-2"):
+                            dot = ui.element("span").classes("w-2.5 h-2.5 rounded-full shrink-0")
+                            dot.style(f"background-color: {profile.color};")
+                            ui.label(profile.name).classes("font-semibold text-slate-900")
+                            ui.label(
+                                format_profile_summary(profile, self._gpu_available_ui, default_ext)
+                            ).classes("vc-mono text-slate-500")
+                        ui.label(f"{len(runs)} 個輸出").classes("vc-mono text-slate-600")
+
+                    for run_items in runs:
+                        if len(run_items) >= 2:
+                            chain = " → ".join(e.display_name for e in run_items)
+                            with ui.row().classes(
+                                "w-full items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-blue-50 border border-blue-200 text-xs"
+                            ):
+                                ui.label(f"🔗 合併 {len(run_items)} 段：{chain}").classes(
+                                    "font-medium text-blue-900 truncate flex-1 vc-selectable"
+                                )
+                                ui.label("輸出成 1 個檔案").classes("vc-mono text-blue-700 shrink-0")
+                            continue
+
+                        entry = run_items[0]
+                        tags: List[str] = []
+                        if entry.override.fix_timeline:
+                            tags.append("整理時間軸")
+                        if entry.override.force_cfr:
+                            tags.append(
+                                f"CFR {entry.override.cfr_fps}" if entry.override.cfr_fps else "CFR"
+                            )
+                        if entry.override.optimize_seek:
+                            tags.append(f"短GOP {profile.gop_seconds:g}s")
+                        frz_cnt = count_active_freeze_segments(
+                            entry.override,
+                            entry.duration,
+                            float(settings.freeze_keep_margin or 0.0),
+                        )
+                        if frz_cnt:
+                            tags.append(f"剪除凍結 {frz_cnt} 段")
+                        if entry.override.trim_enabled:
+                            tags.append("裁剪")
+                        if entry.override.subtitle_path:
+                            tags.append("硬字幕" if entry.override.subtitle_mode == "hard" else "外掛軟字幕")
+
+                        with ui.row().classes(
+                            "w-full items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-xs"
+                        ):
+                            ui.label(entry.display_name).classes(
+                                "font-medium text-slate-800 truncate flex-1 vc-selectable"
+                            )
+                            ui.label(" · ".join(tags) or "無額外修復").classes(
+                                "vc-mono text-slate-500 shrink-0"
+                            )
 
     def _sync_step4_visibility(self) -> None:
         snap = self.manager.get_snapshot()
@@ -1401,6 +2100,7 @@ class VideoConverterApp:
         self.progress_card.set_visibility(show_progress)
 
     def _reset_for_new_batch(self) -> None:
+        self._diag_cancel_event.set()
         self.manager.reset_for_new_batch()
         self.manager.iso_mounts.dismount_all()
         self.preview_registry.clear()
@@ -1416,16 +2116,10 @@ class VideoConverterApp:
         self.progress_card.set_visibility(False)
 
     # ------------------------------------------------------------------
-    # Settings & UI Sync
+    # Settings & Sync
     # ------------------------------------------------------------------
     def _collect_settings(self) -> ConversionSettings:
-        target_val = self.target_side_input.value
-        crf_val = self.crf_input.value
         minlen_val = self.makemkv_minlen_input.value
-        use_gpu = bool(self.use_gpu_cb.value)
-        encoder = str(self.gpu_encoder_select.value or self.saved_gpu_encoder or "hevc_nvenc")
-        safe_target = max(144, min(4320, int(target_val))) if target_val is not None else 1080
-        safe_crf = max(0, min(51, int(crf_val))) if crf_val is not None else 18
         safe_minlen = max(0, min(86400, int(minlen_val))) if minlen_val is not None else 0
         return ConversionSettings(
             mode=str(self.mode_toggle.value or "normal"),
@@ -1434,67 +2128,43 @@ class VideoConverterApp:
             makemkv_temp_dir=(self.makemkv_temp_input.value or "").strip(),
             makemkv_min_length=safe_minlen,
             makemkv_direct_mkv=bool(self.makemkv_direct_cb.value),
+            gop_warn_seconds=max(1.0, min(30.0, float(self.gop_warn_input.value or 4.0))),
+            gop_seconds=max(0.5, min(10.0, float(self.gop_seconds_input.value or 2.0))),
+            freeze_noise=max(0.0001, min(0.5, float(self.freeze_noise_input.value or 0.001))),
+            freeze_duration=max(0.2, min(120.0, float(self.freeze_duration_input.value or 2.0))),
+            freeze_keep_margin=max(0.0, min(30.0, float(self.freeze_keep_margin_input.value or 0.0))),
             extension=str(self.extension_select.value or ".mp4"),
-            keep_res=bool(self.keep_res_cb.value),
-            target_side=safe_target,
             output_folder=(self.output_folder_input.value or "").strip(),
             keep_subtitles=bool(self.keep_subtitles_cb.value),
             no_overwrite=bool(self.no_overwrite_cb.value),
-            use_gpu=use_gpu,
-            gpu_encoder=encoder,
-            quality_level=str(self.preset_select.value or "slow"),
-            pass_mode=str(self.pass_mode_toggle.value or "single"),
-            rate_mode=str(self.rate_mode_toggle.value or "crf"),
-            crf=safe_crf,
-            bitrate_2pass=(self.bitrate_2pass_input.value or "").strip(),
-            vbr_target=(self.vbr_target_input.value or "").strip(),
-            vbr_min=(self.vbr_min_input.value or "").strip(),
-            vbr_max=(self.vbr_max_input.value or "").strip(),
-            vbr_buf=(self.vbr_buf_input.value or "").strip(),
-            crf_maxrate=(self.crf_maxrate_input.value or "").strip(),
-            crf_bufsize=(self.crf_bufsize_input.value or "").strip(),
+            use_gpu=self._gpu_available_ui,
+            gpu_encoder=(
+                self._usable_gpu_encoders_ui[0]
+                if self._usable_gpu_encoders_ui
+                else self.settings.gpu_encoder
+            ),
         )
 
     def _on_setting_changed(self) -> None:
-        if self._suppress_settings_sync:
-            return
         self.settings = self._collect_settings()
-        if self._gpu_applied_once:
-            self.saved_gpu_preference = self.settings.use_gpu
-            self.saved_gpu_encoder = self.settings.gpu_encoder
-        else:
-            self.settings.use_gpu = self.saved_gpu_preference
-            self.settings.gpu_encoder = self.saved_gpu_encoder
         try:
-            save_settings(self.settings)
+            save_settings(self.settings, profiles=self.profiles)
         except OSError as exc:
             self.manager.append_log(f"警告：無法儲存設定檔 settings.json：{exc}")
-        self._sync_ui_state()
+        self._sync_step1_state()
+        if self.current_step == 3:
+            self._render_step3()
 
-    @staticmethod
-    def _is_all_makemkv_direct(
-        settings: ConversionSettings, entries: List[DraftEntry]
-    ) -> bool:
-        """Return True when every selected entry is a direct-output MakeMKV job."""
-        return (
-            bool(settings.makemkv_direct_mkv)
-            and bool(entries)
-            and all(e.bluray_engine == "makemkv" for e in entries)
-        )
-
-    def _sync_ui_state(self) -> None:
+    def _sync_step1_state(self) -> None:
         mode = self.mode_toggle.value
         is_ts = mode == "ts"
         is_bluray = mode == "bluray"
-        ts_copy = is_ts and bool(self.ts_copy_cb.value)
-
         self.ts_copy_row.set_visibility(is_ts)
         self.bluray_panel.set_visibility(is_bluray)
         self.browse_btn.set_visibility(not is_bluray)
         self.browse_iso_btn.set_visibility(is_bluray)
         self.browse_bdmv_btn.set_visibility(is_bluray)
         self.scan_disc_btn.set_visibility(is_bluray)
-
         if is_ts:
             self.input_label.set_text("輸入包含 TS 檔的資料夾路徑")
             self.browse_btn.set_text("選擇資料夾...")
@@ -1504,54 +2174,8 @@ class VideoConverterApp:
             self.input_label.set_text("輸入影片（每行一個完整路徑）")
             self.browse_btn.set_text("選擇影片檔案...")
 
-        selected_valid = [e for e in self.draft_entries if e.selected and not e.error]
-        has_makemkv = any(e.bluray_engine == "makemkv" for e in selected_valid)
-        if self.makemkv_direct_row is not None:
-            self.makemkv_direct_row.set_visibility(has_makemkv)
-        direct_mkv = bool(self.makemkv_direct_cb.value) if self.makemkv_direct_cb else False
-        all_makemkv_direct = bool(
-            has_makemkv
-            and direct_mkv
-            and all(e.bluray_engine == "makemkv" for e in selected_valid)
-        )
-
         is_avi = (self.extension_select.value or "").lower() == ".avi"
-        self.avi_warning_banner.set_visibility(is_avi and not all_makemkv_direct)
-        if self.extension_select is not None:
-            if all_makemkv_direct:
-                self.extension_select.disable()
-            else:
-                self.extension_select.enable()
-
-        if ts_copy or all_makemkv_direct:
-            self.encode_card.classes(add="vc-muted-section")
-            self.rate_card.classes(add="vc-muted-section")
-        else:
-            self.encode_card.classes(remove="vc-muted-section")
-            self.rate_card.classes(remove="vc-muted-section")
-
-        use_gpu = bool(self.use_gpu_cb.value)
-        self.gpu_encoder_wrap.set_visibility(use_gpu)
-
-        level = self.preset_select.value or "slow"
-        if use_gpu:
-            self.preset_hint.set_text(f"對應 NVENC: {GPU_PRESET_MAP.get(level, 'p5')}")
-        else:
-            self.preset_hint.set_text(f"對應 libx264: {CPU_PRESET_MAP.get(level, 'slow')}")
-
-        if self.keep_res_cb.value:
-            self.target_side_input.disable()
-        else:
-            self.target_side_input.enable()
-
-        is_twopass = self.pass_mode_toggle.value == "twopass"
-        self.singlepass_panel.set_visibility(not is_twopass)
-        self.twopass_panel.set_visibility(is_twopass)
-        self.twopass_gpu_note.set_visibility(use_gpu)
-
-        is_crf = self.rate_mode_toggle.value == "crf"
-        self.crf_fields.set_visibility(is_crf)
-        self.vbr_fields.set_visibility(not is_crf)
+        self.avi_warning_banner.set_visibility(is_avi)
 
     # ------------------------------------------------------------------
     # Event Handlers
@@ -1698,9 +2322,10 @@ class VideoConverterApp:
         self.manager.start_gpu_probe()
 
     def _on_start_clicked(self) -> None:
+        self._diag_cancel_event.set()
         settings = self._collect_settings()
         try:
-            save_settings(settings)
+            save_settings(settings, profiles=self.profiles)
         except OSError:
             pass
 
@@ -1709,15 +2334,21 @@ class VideoConverterApp:
             ui.notify("沒有可轉檔的有效檔案。", type="warning")
             return
 
-        warning = (
-            None
-            if self._is_all_makemkv_direct(settings, valid)
-            else container_compatibility_warning(settings)
-        )
-        if warning:
+        profile_map = {p.id: p for p in self.profiles}
+        avi_warning = None
+        for e in valid:
+            prof = profile_map.get(e.override.profile_id)
+            eff_s, is_copy = apply_profile_to_settings(settings, prof)
+            if not (e.bluray_engine == "makemkv" and settings.makemkv_direct_mkv):
+                w = container_compatibility_warning(eff_s)
+                if w:
+                    avi_warning = w
+                    break
+
+        if avi_warning:
             with ui.dialog() as dialog, ui.card().classes("p-5 max-w-md"):
                 ui.label("格式相容性提醒").classes("text-base font-semibold text-slate-900")
-                ui.label(f"{warning}\n\n仍要繼續嗎？").classes(
+                ui.label(f"{avi_warning}\n\n仍要繼續嗎？").classes(
                     "text-sm text-slate-600 whitespace-pre-line mt-2"
                 )
                 with ui.row().classes("w-full justify-end gap-2 mt-4"):
@@ -1732,20 +2363,49 @@ class VideoConverterApp:
         self._launch_batch(valid, settings)
 
     def _launch_batch(self, valid: List[DraftEntry], settings: ConversionSettings) -> None:
-        paths = [e.path for e in valid]
-        overrides = [e.override for e in valid]
-        bluray_specs = [
-            {
-                "bluray_engine": e.bluray_engine,
-                "bluray_source": e.bluray_source,
-                "bluray_title_id": e.bluray_title_id,
-                "bluray_size_bytes": e.bluray_size_bytes,
-                "display_name": e.display_name,
-            }
-            for e in valid
-        ]
+        paths: List[str] = []
+        overrides: List[FileOverride] = []
+        bluray_specs: List[Dict] = []
+
+        # Emit jobs grouped by profile and consecutive merge_group_id so merged
+        # adjacent videos become one output job in the exact dragged order.
+        for profile in self.profiles:
+            members = [
+                e for e in valid if (e.override.profile_id or "gpu_balanced") == profile.id
+            ]
+            for run_items in self._group_profile_runs(members):
+                if len(run_items) >= 2:
+                    first = run_items[0]
+                    paths.append(first.path)
+                    overrides.append(first.override)
+                    disp = f"{first.display_name} 等 {len(run_items)} 段合併"
+                    bluray_specs.append(
+                        {
+                            "display_name": disp,
+                            "merge_paths": [e.path for e in run_items],
+                            "merge_overrides": [e.override for e in run_items],
+                        }
+                    )
+                else:
+                    e = run_items[0]
+                    paths.append(e.path)
+                    overrides.append(e.override)
+                    bluray_specs.append(
+                        {
+                            "bluray_engine": e.bluray_engine,
+                            "bluray_source": e.bluray_source,
+                            "bluray_title_id": e.bluray_title_id,
+                            "bluray_size_bytes": e.bluray_size_bytes,
+                            "display_name": e.display_name,
+                        }
+                    )
+
         error = self.manager.start_batch(
-            paths, settings, overrides=overrides, bluray_specs=bluray_specs
+            paths,
+            settings,
+            overrides=overrides,
+            bluray_specs=bluray_specs,
+            profiles=self.profiles,
         )
         if error:
             ui.notify(error, type="warning")
@@ -1769,12 +2429,11 @@ class VideoConverterApp:
         dialog.open()
 
     # ------------------------------------------------------------------
-    # Periodic Snapshot Polling
+    # Periodic Polling (BatchManager + background Step 2 diagnostics)
     # ------------------------------------------------------------------
     def _refresh_from_manager(self) -> None:
         snap = self.manager.get_snapshot()
 
-        # GPU probe badge & controls
         if snap.gpu_probing:
             self.gpu_badge.classes(
                 replace="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full "
@@ -1783,8 +2442,9 @@ class VideoConverterApp:
             self.gpu_badge_dot.classes(replace="w-2 h-2 rounded-full bg-amber-500")
             self.gpu_badge_text.set_text("NVENC 偵測中...")
             self.gpu_retry_btn.disable()
-            self.use_gpu_cb.disable()
         elif snap.gpu_available:
+            self._gpu_available_ui = True
+            self._usable_gpu_encoders_ui = list(snap.usable_gpu_encoders)
             self.gpu_badge.classes(
                 replace="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full "
                 "bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium"
@@ -1792,26 +2452,19 @@ class VideoConverterApp:
             self.gpu_badge_dot.classes(replace="w-2 h-2 rounded-full bg-emerald-500")
             self.gpu_badge_text.set_text(f"NVENC 可用 ({len(snap.usable_gpu_encoders)})")
             self.gpu_retry_btn.enable()
-            self.use_gpu_cb.enable()
-            # Suppress synchronous on_change callbacks during programmatic GPU sync
-            # so saved_gpu_preference is never overwritten by the initial False state.
-            self._suppress_settings_sync = True
-            try:
-                if self.gpu_encoder_select.options != snap.usable_gpu_encoders:
-                    self.gpu_encoder_select.set_options(snap.usable_gpu_encoders)
-                if not self._gpu_applied_once and not snap.running:
-                    target_encoder = (
-                        self.saved_gpu_encoder
-                        if self.saved_gpu_encoder in snap.usable_gpu_encoders
-                        else snap.usable_gpu_encoders[0]
-                    )
-                    self.gpu_encoder_select.set_value(target_encoder)
-                    self.use_gpu_cb.set_value(self.saved_gpu_preference)
-                    self._gpu_applied_once = True
-                    self._sync_ui_state()
-            finally:
-                self._suppress_settings_sync = False
+            if not self._gpu_applied_once:
+                self._gpu_applied_once = True
+                # Only fall back if a profile requests a GPU encoder that is not usable;
+                # preserve persisted CPU (libx264) or valid GPU choices.
+                for prof in self.profiles:
+                    if not prof.is_copy and prof.use_gpu:
+                        if prof.gpu_encoder not in snap.usable_gpu_encoders:
+                            prof.gpu_encoder = snap.usable_gpu_encoders[0]
+                if self.current_step == 3:
+                    self._render_step3()
         else:
+            self._gpu_available_ui = False
+            self._usable_gpu_encoders_ui = []
             self.gpu_badge.classes(
                 replace="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full "
                 "bg-rose-50 text-rose-700 border border-rose-200 font-medium"
@@ -1819,25 +2472,17 @@ class VideoConverterApp:
             self.gpu_badge_dot.classes(replace="w-2 h-2 rounded-full bg-rose-500")
             self.gpu_badge_text.set_text("NVENC 不可用 (CPU)")
             self.gpu_retry_btn.enable()
-            self._suppress_settings_sync = True
-            try:
-                self.use_gpu_cb.set_value(False)
-                self.use_gpu_cb.disable()
-                if not self._gpu_applied_once:
-                    self._gpu_applied_once = True
-                    self._sync_ui_state()
-            finally:
-                self._suppress_settings_sync = False
+            if not self._gpu_applied_once:
+                self._gpu_applied_once = True
+                if self.current_step == 3:
+                    self._render_step3()
 
-        # MakeMKV detection status inside Blu-ray / ISO panel
         if snap.makemkv_probing:
             self.makemkv_status_label.set_text("MakeMKV 偵測中...")
             self.makemkv_retry_btn.disable()
             self.scan_disc_btn.disable()
         elif snap.makemkv_available:
-            self.makemkv_status_label.set_text(
-                f"✓ 已載入內建 MakeMKV：{snap.makemkv_version}"
-            )
+            self.makemkv_status_label.set_text(f"✓ 已載入內建 MakeMKV：{snap.makemkv_version}")
             self.makemkv_status_label.classes(replace="text-xs text-emerald-700 font-medium")
             self.makemkv_retry_btn.enable()
             self.scan_disc_btn.enable()
@@ -1848,6 +2493,17 @@ class VideoConverterApp:
             self.makemkv_status_label.classes(replace="text-xs text-amber-700")
             self.makemkv_retry_btn.enable()
             self.scan_disc_btn.disable()
+
+        # Refresh Step 2 live; only refresh Step 3 when a phase/assignment actually changes
+        # so freeze-scan percentage ticks never cancel an active drag-and-drop operation.
+        if self._diag_dirty:
+            self._diag_dirty = False
+            if self.current_step == 2:
+                self._render_file_list()
+        if self._diag_profile_dirty:
+            self._diag_profile_dirty = False
+            if self.current_step == 3:
+                self._render_step3()
 
         # Global status pill
         if snap.running:
@@ -1886,7 +2542,6 @@ class VideoConverterApp:
             self.stop_btn.disable()
             self.new_batch_btn.enable()
 
-        # Progress & queue
         done_count = snap.success_count + snap.failed_count
         self.stage_label.set_text(snap.stage_text)
         self.overall_text_label.set_text(
@@ -1906,7 +2561,6 @@ class VideoConverterApp:
         else:
             self.current_file_label.set_text("目前檔案：尚未開始")
 
-        # Keep browser tab title updated so background progress stays visible.
         if snap.running:
             new_title = f"[{snap.overall_percent:.0f}%] Video Converter"
         elif snap.finished and not snap.interrupted:
@@ -1917,7 +2571,6 @@ class VideoConverterApp:
             self._last_title = new_title
             ui.run_javascript(f"document.title = {new_title!r};")
 
-        # Keep browser close-warning flag in sync with active conversion state.
         if bool(snap.running) != self._last_converting_flag:
             self._last_converting_flag = bool(snap.running)
             js_flag = "true" if self._last_converting_flag else "false"
@@ -1944,7 +2597,6 @@ class VideoConverterApp:
             )
 
     def _reveal_output_path(self, output_path: str) -> None:
-        """Open the destination folder in the OS file manager, selecting the file."""
         if not output_path:
             return
         norm_path = os.path.normpath(output_path)
@@ -1961,7 +2613,6 @@ class VideoConverterApp:
                 subprocess.Popen(["xdg-open", target_dir])
 
     def _render_queue(self, jobs: List[JobItem]) -> None:
-        """Update queue row widgets in place to avoid flicker and keep smooth transitions."""
         keys = [job.index for job in jobs]
         if keys != self._queue_row_keys:
             self.queue_container.clear()
@@ -1975,18 +2626,35 @@ class VideoConverterApp:
                         with ui.row().classes("items-center gap-3 flex-1 min-w-0 no-wrap"):
                             ui.label(str(job.index)).classes("vc-mono text-slate-400 w-5")
                             with ui.column().classes("gap-0.5 flex-1 min-w-0"):
-                                ui.label(job.display_name).classes(
-                                    "font-medium text-slate-800 truncate w-full vc-selectable"
-                                )
+                                with ui.row().classes("items-center gap-2 min-w-0"):
+                                    ui.label(job.display_name).classes(
+                                        "font-medium text-slate-800 truncate vc-selectable"
+                                    )
+                                    if job.profile_name:
+                                        p_badge = ui.label(job.profile_name).classes(
+                                            "text-[11px] px-1.5 py-0.5 rounded-full border shrink-0"
+                                        )
+                                        if job.profile_color:
+                                            p_badge.style(
+                                                f"color: {job.profile_color}; border-color: {job.profile_color}66; background-color: {job.profile_color}14;"
+                                            )
                                 sub_lbl = ui.label(job.settings_summary).classes(
                                     "vc-mono text-slate-500 truncate w-full vc-selectable"
                                 )
                         with ui.row().classes("items-center gap-2.5 shrink-0"):
+                            info_btn = (
+                                ui.button(
+                                    icon="info_outline",
+                                    on_click=lambda idx=job.index: self._open_queue_info(idx),
+                                )
+                                .props("flat round dense color=primary size=sm")
+                                .tooltip("檢視影片資訊")
+                            )
                             open_btn = (
                                 ui.button(
                                     "開啟位置",
                                     icon="folder_open",
-                                    on_click=lambda p_ref=None, idx=job.index: self._reveal_output_path(
+                                    on_click=lambda idx=job.index: self._reveal_output_path(
                                         self._queue_row_refs.get(idx, {}).get("output_path", "")
                                     ),
                                 )
@@ -2004,7 +2672,10 @@ class VideoConverterApp:
                         "sub": sub_lbl,
                         "pct": pct_lbl,
                         "badge": badge_lbl,
+                        "info_btn": info_btn,
                         "open_btn": open_btn,
+                        "source_path": job.path,
+                        "display_name": job.display_name,
                         "output_path": job.output_path,
                     }
 
@@ -2013,6 +2684,8 @@ class VideoConverterApp:
             if not ref:
                 continue
             ref["output_path"] = job.output_path
+            ref["source_path"] = job.path
+            ref["display_name"] = job.display_name
             label_text, badge_cls = STATUS_BADGE_MAP.get(
                 job.status, ("等待中", "bg-slate-100 text-slate-600")
             )
@@ -2026,6 +2699,20 @@ class VideoConverterApp:
             ref["badge"].set_text(label_text)
             ref["badge"].classes(replace=f"px-2 py-0.5 rounded-full font-medium {badge_cls}")
             ref["open_btn"].set_visibility(job.status == "success" and bool(job.output_path))
+            has_inspectable = os.path.isfile(job.path) or (
+                job.status == "success" and bool(job.output_path) and os.path.isfile(job.output_path)
+            )
+            ref["info_btn"].set_visibility(has_inspectable)
+
+    def _open_queue_info(self, job_index: int) -> None:
+        ref = self._queue_row_refs.get(job_index)
+        if not ref:
+            return
+        open_info_dialog(
+            video_path=ref.get("source_path", ""),
+            display_name=ref.get("display_name", ""),
+            output_path=ref.get("output_path", ""),
+        )
 
     def _render_logs(self) -> None:
         keyword = (self.log_filter_input.value or "").strip().lower()
